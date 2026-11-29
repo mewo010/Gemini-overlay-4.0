@@ -34,6 +34,23 @@ GLIDE_START = 0.20            # ... while the sideways glide already blends in (
 PANEL_MARGIN = 16             # window margin around the panel (halo + shadow live here)
 ORB_FADE_END = 0.34           # the orb has dissolved into the surface by this point of the unfold
 ORB_SCALE_MIN = 0.72          # the orb contracts slightly as it hands over
+HOVER_RATE = 11.0             # chat hover easing (1/seconds): quick but never snappy
+HOVER_LIFT = 3.0              # px the panel rises inside its (fixed) window while hovered
+
+
+def hover_ease(cur, target, dt, rate=HOVER_RATE):
+    """Frame-rate independent easing for the chat's hover response (0..1)."""
+    return cur + (target - cur) * (1.0 - math.exp(-rate * max(0.0, dt)))
+
+
+def hover_margins(hv, base=PANEL_MARGIN, lift=HOVER_LIFT):
+    """Layout margins that lift the panel by `lift` px while keeping the TOTAL constant.
+
+    Keeping left+right and top+bottom unchanged means the window target computed by target() does not move,
+    so the hover lift can never fight the unfold or the streaming spring.
+    """
+    up = int(round(lift * max(0.0, min(1.0, hv))))
+    return (int(base), int(base) - up, int(base), int(base) + up)
 
 
 def _c01(t): return max(0.0, min(1.0, t))
@@ -138,16 +155,28 @@ def _alpha(color, alpha):
     c = QColor(color); c.setAlpha(max(0, min(255, int(alpha)))); return c
 
 
-def paint_panel_frame(painter, rect, radius, accent):
-    """The faint accent halo + soft shadow that make the panel read as the orb's light (scaled by painter opacity)."""
+def paint_panel_frame(painter, rect, radius, accent, hover=0.0):
+    """The accent halo + soft shadow that make the panel read as the orb's light (scaled by painter opacity).
+
+    `hover` (0..1) is the chat's hover ease: the halo widens a little and the shadow grows and drops further,
+    which reads as the surface floating a few pixels above the desktop. Nothing is scaled or moved, so the
+    effect cannot interfere with clicking, selecting, typing or scrolling.
+    """
+    hv = max(0.0, min(1.0, float(hover)))
     rect = QRectF(rect)
     painter.setPen(Qt.PenStyle.NoPen)
-    for i in range(6, 0, -1):
-        painter.setBrush(_alpha(accent, 20 * (1 - (i - 1) / 6) ** 2))
+    halo = 6 + int(round(3 * hv))
+    for i in range(halo, 0, -1):
+        painter.setBrush(_alpha(accent, (20 + 10 * hv) * (1 - (i - 1) / halo) ** 2))
         painter.drawRoundedRect(rect.adjusted(-i, -i, i, i), radius + i, radius + i)
-    for i in range(10):
-        painter.setBrush(QColor(0, 0, 0, int(34 * (1 - i / 10) ** 2)))
-        painter.drawRoundedRect(rect.adjusted(-i, -i + 4, i, i + 4), radius + i, radius + i)
+    depth, drop = 10 + int(round(4 * hv)), 4 + 5 * hv
+    for i in range(depth):
+        painter.setBrush(QColor(0, 0, 0, int((34 + 14 * hv) * (1 - i / depth) ** 2)))
+        painter.drawRoundedRect(rect.adjusted(-i, -i + drop, i, i + drop), radius + i, radius + i)
+    if hv > 0.01:                                   # a fine top rim: the lit edge of a lifted surface
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(_alpha(accent.lighter(150), 72 * hv), 1))
+        painter.drawRoundedRect(rect.adjusted(.5, .5, -.5, -.5), max(1.0, radius - .5), max(1.0, radius - .5))
 
 
 def paint_ghost_surface(painter, rect, radius, surface):

@@ -11,6 +11,8 @@ Reliability rules encoded here:
 """
 import json, random, threading, time
 
+import requests
+
 from .core import SESSION, short_error, subst
 
 CONNECT_TIMEOUT = 8.0          # TCP/TLS connect
@@ -29,12 +31,36 @@ NO_RETRY_STATUS = {400, 401, 403, 404, 405, 413, 422}
 GEMINI_HOST = "generativelanguage.googleapis.com"
 
 
-class AIError(Exception):
-    """A readable failure from one provider. `partial` holds any text already received."""
+def classify_failure(status=None, message=""):
+    """A stable failure category, so every stage of a request is distinguishable instead of 'Gemini failed'.
 
-    def __init__(s, message, status=None, delay=0.0, partial=""):
+    Kinds: auth | rate_limit | not_found | request | server | timeout | network | tls | stream | blocked |
+    cancelled | empty | unknown.
+    """
+    if status in (401, 403): return "auth"
+    if status == 429: return "rate_limit"
+    if status == 404: return "not_found"
+    if status in (408, 504): return "timeout"
+    if isinstance(status, int) and 500 <= status <= 599: return "server"
+    if status == 400: return "request"
+    m = str(message or "").lower()
+    if any(k in m for k in ("tls", "ssl", "certificate")): return "tls"
+    if any(k in m for k in ("name resolution", "dns", "could not connect", "connection failed", "network")): return "network"
+    if any(k in m for k in ("timed out", "timeout", "no response", "took too long", "did not respond")): return "timeout"
+    if "interrupted" in m: return "stream"
+    if "blocked" in m: return "blocked"
+    if "cancelled" in m or "canceled" in m: return "cancelled"
+    if "empty response" in m or "only reasoning" in m: return "empty"
+    return "unknown"
+
+
+class AIError(Exception):
+    """A readable failure from one provider. `partial` holds any text already received; `kind` the category."""
+
+    def __init__(s, message, status=None, delay=0.0, partial="", kind=""):
         super().__init__(message)
         s.message, s.status, s.delay, s.partial = message, status, delay, partial
+        s.kind = kind or classify_failure(status, message)
 
 
 # ---------- context ----------
@@ -90,6 +116,25 @@ def _merge(messages):
         else:
             out.append(dict(m))
     return out
+
+
+def build_parts(text, screen_b64=None, attach_b64=None, audio_b64=None):
+    """The user message parts for one request.
+
+    A manually attached image and the live screen capture are DIFFERENT sources and may coexist: each is
+    introduced by its own short label, so the model can never confuse which pixels are which. The screen
+    capture always comes second (it is the one the click coordinates refer to).
+    """
+    parts = [{"type": "text", "text": text or "Answer the user's spoken request in the attached audio."}]
+    if attach_b64:
+        parts.append({"type": "text", "text": "The next image is the IMAGE THE USER ATTACHED to this message."})
+        parts.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + attach_b64}})
+    if screen_b64:
+        parts.append({"type": "text", "text": "The next image is the CURRENT SCREEN CAPTURE (all x,y coordinates refer to this image)."})
+        parts.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + screen_b64}})
+    if audio_b64:
+        parts.append({"type": "input_audio", "input_audio": {"data": audio_b64, "format": "wav"}})
+    return parts
 
 
 def build_body(cfg, provider, system, history, user_parts, stream=True, kind="chat", effort=None):
@@ -303,8 +348,11 @@ def _answer_from_obj(j):
 
 
 def _retryable(ex):
+    kind = getattr(ex, "kind", "") or classify_failure(ex.status, ex.message)
+    if kind in ("auth", "request", "not_found", "blocked", "cancelled"): return False
     if ex.status in NO_RETRY_STATUS: return False
     if ex.status in RETRY_STATUS: return True
+    if kind in ("server", "timeout", "network", "rate_limit"): return True
     msg = str(ex.message or "").lower()
     return any(k in msg for k in ("high demand", "temporar", "unavailable", "overload", "try again",
                                   "timeout", "timed out", "could not connect", "connection", "no response",
@@ -329,8 +377,11 @@ def _wait(seconds, stop):
 
 
 def _stream_once(url, hdrs, body, on_delta, on_first, on_reason, on_open, stop, cut_at,
-                 first_timeout, idle_timeout, deadline, usage_out):
+                 first_timeout, idle_timeout, deadline, usage_out, metrics=None):
     state = {"first": False, "aborted": None, "reasoning": False, "finish": ""}
+    if metrics is not None:
+        metrics.update({"stage": "connect", "http_status": None, "connect_ms": None, "first_ms": None,
+                        "streamed": False, "timeout": None, "budget_ms": int(max(0.0, first_timeout) * 1000)})
     box = {"r": None}
     text = []
 
@@ -359,9 +410,23 @@ def _stream_once(url, hdrs, body, on_delta, on_first, on_reason, on_open, stop, 
     try:
         try:
             r = SESSION.post(url, json=body, stream=True, timeout=(min(CONNECT_TIMEOUT, read_timeout), read_timeout), headers=hdrs)
+        except requests.exceptions.SSLError as ex:
+            raise AIError(f"TLS error ({str(ex)[:100]})", kind="tls")
+        except requests.exceptions.ConnectTimeout:
+            if metrics is not None: metrics.update({"timeout": "first", "stage": "connect"})
+            raise AIError(f"connection timed out after {min(CONNECT_TIMEOUT, read_timeout):.1f} s", kind="timeout")
+        except requests.exceptions.ReadTimeout:
+            if metrics is not None: metrics.update({"timeout": "first", "stage": "pre-response"})
+            raise AIError(f"no response in {read_timeout:.1f} s", kind="timeout")
+        except requests.exceptions.ConnectionError as ex:
+            raise AIError(f"could not connect ({str(ex)[:100]})", kind="network")
         except Exception as ex:
-            raise AIError(f"could not connect ({str(ex)[:110]})")
+            raise AIError(f"could not connect ({str(ex)[:100]})", kind="network")
         box["r"] = r
+        if metrics is not None:
+            metrics["connect_ms"] = int((time.time() - started) * 1000)
+            metrics["http_status"] = int(r.status_code)
+            metrics["stage"] = "pre-response"
         if r.status_code != 200:
             msg, delay = short_error(r)
             raise AIError(msg, status=r.status_code, delay=delay)
@@ -377,6 +442,8 @@ def _stream_once(url, hdrs, body, on_delta, on_first, on_reason, on_open, stop, 
             answer = _answer_from_obj(j)                  # a provider that ignored stream: true
             if not answer: raise AIError("empty response")
             state["first"] = True; t_first.cancel()
+            if metrics is not None:
+                metrics["first_ms"] = int((time.time() - started) * 1000); metrics["stage"] = "done"
             if on_first: on_first()
             if on_delta: on_delta(answer)
             return answer
@@ -412,7 +479,10 @@ def _stream_once(url, hdrs, body, on_delta, on_first, on_reason, on_open, stop, 
             if not delta: continue
             if not state["first"]:
                 state["first"] = True; t_first.cancel()
+                if metrics is not None:
+                    metrics["first_ms"] = int((time.time() - started) * 1000); metrics["stage"] = "stream"
                 if on_first: on_first()
+            if metrics is not None: metrics["streamed"] = True
             text.append(delta)
             full = "".join(text)
             if on_delta: on_delta(full)
@@ -428,18 +498,26 @@ def _stream_once(url, hdrs, body, on_delta, on_first, on_reason, on_open, stop, 
                           else "took too long", partial=full)
         if not full:
             if state["finish"] and state["finish"].upper() in ("SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT"):
-                raise AIError("the response was blocked by the safety filter")
-            raise AIError("only reasoning was returned" if state["reasoning"] else "empty response")
+                raise AIError("the response was blocked by the safety filter", kind="blocked")
+            raise AIError("only reasoning was returned" if state["reasoning"] else "empty response", kind="empty")
+        if metrics is not None: metrics["stage"] = "done"
         return full
-    except AIError:
+    except AIError as ex:
+        if metrics is not None:
+            metrics["stage"] = "stream" if metrics.get("streamed") else "pre-response"
+            if state["aborted"]: metrics["timeout"] = state["aborted"]
+            if not ex.kind: ex.kind = classify_failure(ex.status, ex.message)
         raise
     except Exception as ex:
         full = "".join(text)
         why = state["aborted"]
-        if why == "first": raise AIError(f"no response in {first_timeout:.1f} s", partial=full)
-        if why == "total": raise AIError(f"no complete answer after {int(time.time() - started)} s", partial=full)
-        if full: raise AIError(f"connection interrupted ({str(ex)[:110]})", partial=full)
-        raise AIError(f"connection failed ({str(ex)[:110]})")
+        if metrics is not None:
+            metrics["stage"] = "stream" if metrics.get("streamed") else "pre-response"
+            if why: metrics["timeout"] = why
+        if why == "first": raise AIError(f"no response in {first_timeout:.1f} s", partial=full, kind="timeout")
+        if why == "total": raise AIError(f"no complete answer after {int(time.time() - started)} s", partial=full, kind="timeout")
+        if full: raise AIError(f"connection interrupted ({str(ex)[:110]})", partial=full, kind="stream")
+        raise AIError(f"connection failed ({str(ex)[:110]})", kind="network")
     finally:
         t_first.cancel(); t_total.cancel(); close()
 
@@ -447,7 +525,8 @@ def _stream_once(url, hdrs, body, on_delta, on_first, on_reason, on_open, stop, 
 def stream_chat(provider, body, headers=None, on_delta=None, on_first=None, on_reason=None,
                 on_open=None, stop=None, cut_at=None, usage_out=None, effort=None, on_retry=None,
                 first_timeout=FIRST_TOKEN_TIMEOUT, idle_timeout=IDLE_TIMEOUT,
-                total_timeout=TOTAL_TIMEOUT, max_attempts=MAX_ATTEMPTS, pre_response_timeout=None):
+                total_timeout=TOTAL_TIMEOUT, max_attempts=MAX_ATTEMPTS, pre_response_timeout=None,
+                diag=None):
     """POST one request and consume the stream, calling on_delta(full_text) as content arrives.
 
     Retries temporary congestion with exponential backoff + jitter, honouring Retry-After/RetryInfo.
@@ -458,10 +537,20 @@ def stream_chat(provider, body, headers=None, on_delta=None, on_first=None, on_r
     another provider is configured. When it expires the caller moves to the next provider immediately instead
     of waiting through a long Retry-After.
 
+    `diag`, when given, is filled with non-sensitive diagnostics for THIS configuration: its id / name / model,
+    the endpoint kind, and one record per HTTP attempt (status, connect time, time to first token, timeout stage,
+    failure kind). Keys, headers and message contents are never recorded.
+
     Returns the full answer; raises AIError with a readable reason (and any partial text).
     """
     hdrs = {"Accept": "text/event-stream", "Content-Type": "application/json"}
     hdrs.update(headers or {})
+    started_all = time.time()
+    if diag is not None:
+        diag.clear()
+        diag.update({"provider_id": provider.get("id"), "name": provider.get("name"),
+                     "model": provider.get("model"), "endpoint": "openai-compatible",
+                     "attempts": [], "ok": False, "error_kind": "", "total_ms": None})
     native_url = gemini_native_url(provider)
     url, payload_hdrs, payload = provider.get("url", ""), hdrs, body
     native = False
@@ -479,42 +568,72 @@ def stream_chat(provider, body, headers=None, on_delta=None, on_first=None, on_r
     deadline = start + total_timeout
     ready_deadline = start + min(total_timeout, float(pre_response_timeout)) if pre_response_timeout else None
     last = None
-    for attempt in range(1, max(1, int(max_attempts)) + 1):
-        now = time.time()
-        if ready_deadline is not None and now >= ready_deadline:
-            why = f"provider did not respond within {float(pre_response_timeout):.1f} s"
-            raise AIError(f"{last.message} ({why})" if last else why,
-                          last.status if last else None, last.delay if last else 0.0)
-        first_budget = first_timeout
-        if ready_deadline is not None: first_budget = max(0.5, min(first_timeout, ready_deadline - now))
-        attempt_usage = {}
-        try:
+    def finish_diag(ok, kind=""):
+        if diag is None: return
+        diag["ok"] = bool(ok); diag["error_kind"] = kind
+        diag["endpoint"] = "gemini-native" if native else "openai-compatible"
+        diag["total_ms"] = int((time.time() - started_all) * 1000)
+
+    try:
+        for attempt in range(1, max(1, int(max_attempts)) + 1):
+            now = time.time()
+            if ready_deadline is not None and now >= ready_deadline:
+                why = f"provider did not respond within {float(pre_response_timeout):.1f} s"
+                raise AIError(f"{last.message} ({why})" if last else why,
+                              last.status if last else None, last.delay if last else 0.0,
+                              kind=getattr(last, "kind", "") or "timeout")
+            first_budget = first_timeout
+            if ready_deadline is not None: first_budget = max(0.5, min(first_timeout, ready_deadline - now))
+            attempt_usage, metrics = {}, {}
+            rec = {"attempt": attempt, "status": None, "kind": "", "connect_ms": None,
+                   "first_ms": None, "timeout": None, "stage": "connect"}
+            if diag is not None: diag["endpoint"] = "gemini-native" if native else "openai-compatible"; diag["attempts"].append(rec)
             try:
-                return _stream_once(url, payload_hdrs, payload, on_delta, on_first, on_reason, on_open, stop,
-                                    cut_at, first_budget, idle_timeout, deadline, attempt_usage)
-            finally:
-                _add_usage(usage_out, attempt_usage)              # each HTTP attempt is counted once, even on failure
-        except AIError as ex:
-            last = ex
-            if ex.partial: raise                                  # never replay text the user already saw
-            if native and ex.status in (400, 404, 405, 415):
-                native = False                                    # unexpected native rejection: use the compat URL
-                url, payload_hdrs, payload = compat
-                if on_retry: on_retry("native endpoint refused this model, using the compatible endpoint", 0, attempt)
-                continue
-            if ready_deadline is not None and time.time() >= ready_deadline:
-                raise AIError(f"{ex.message} (provider did not respond within {float(pre_response_timeout):.1f} s)",
-                              ex.status, ex.delay)
-            if not _retryable(ex) or attempt >= max_attempts:
-                if attempt > 1: raise AIError(f"{ex.message} (after {attempt} attempts)", ex.status, ex.delay)
-                raise
-            delay = _retry_delay(ex, attempt)
-            if ready_deadline is not None and delay > 4.0:
-                raise AIError(f"{ex.message} (provider asked to wait {delay:.0f} s; switching provider)", ex.status, ex.delay)
-            limit = deadline if ready_deadline is None else min(deadline, ready_deadline)
-            if time.time() + delay >= limit:
-                why = "before switching provider" if ready_deadline is not None else "to retry"
-                raise AIError(f"{ex.message} (no time left {why})", ex.status, ex.delay)
-            if on_retry: on_retry(ex.message, delay, attempt)
-            if _wait(delay, stop): raise AIError("cancelled")
+                try:
+                    answer = _stream_once(url, payload_hdrs, payload, on_delta, on_first, on_reason, on_open, stop,
+                                          cut_at, first_budget, idle_timeout, deadline, attempt_usage, metrics)
+                    rec.update({"status": metrics.get("http_status"), "kind": "", "connect_ms": metrics.get("connect_ms"),
+                                "first_ms": metrics.get("first_ms"), "timeout": metrics.get("timeout"),
+                                "stage": metrics.get("stage")})
+                    finish_diag(True)
+                    return answer
+                finally:
+                    _add_usage(usage_out, attempt_usage)              # each HTTP attempt is counted once, even on failure
+            except AIError as ex:
+                last = ex
+                rec.update({"status": metrics.get("http_status") if metrics.get("http_status") is not None else ex.status,
+                            "kind": ex.kind, "connect_ms": metrics.get("connect_ms"),
+                            "first_ms": metrics.get("first_ms"), "timeout": metrics.get("timeout"),
+                            "stage": metrics.get("stage") or ("stream" if metrics.get("streamed") else "pre-response")})
+                if ex.partial:
+                    finish_diag(False, ex.kind); raise                  # never replay text the user already saw
+                if native and ex.status in (400, 404, 405, 415):
+                    native = False                                    # unexpected native rejection: use the compat URL
+                    url, payload_hdrs, payload = compat
+                    if on_retry: on_retry("native endpoint refused this model, using the compatible endpoint", 0, attempt)
+                    continue
+                if ready_deadline is not None and time.time() >= ready_deadline:
+                    finish_diag(False, ex.kind or "timeout")
+                    raise AIError(f"{ex.message} (provider did not respond within {float(pre_response_timeout):.1f} s)",
+                                  ex.status, ex.delay, kind=ex.kind or "timeout")
+                if not _retryable(ex) or attempt >= max_attempts:
+                    finish_diag(False, ex.kind)
+                    if attempt > 1: raise AIError(f"{ex.message} (after {attempt} attempts)", ex.status, ex.delay, kind=ex.kind)
+                    raise
+                delay = _retry_delay(ex, attempt)
+                if ready_deadline is not None and delay > 4.0:
+                    finish_diag(False, ex.kind)
+                    raise AIError(f"{ex.message} (provider asked to wait {delay:.0f} s; switching provider)", ex.status, ex.delay, kind=ex.kind)
+                limit = deadline if ready_deadline is None else min(deadline, ready_deadline)
+                if time.time() + delay >= limit:
+                    why = "before switching provider" if ready_deadline is not None else "to retry"
+                    finish_diag(False, ex.kind)
+                    raise AIError(f"{ex.message} (no time left {why})", ex.status, ex.delay, kind=ex.kind)
+                if on_retry: on_retry(ex.message, delay, attempt)
+                if _wait(delay, stop):
+                    finish_diag(False, "cancelled")
+                    raise AIError("cancelled", kind="cancelled")
+    except AIError as ex:
+        finish_diag(False, getattr(ex, "kind", ""))
+        raise
     raise last or AIError("empty response")

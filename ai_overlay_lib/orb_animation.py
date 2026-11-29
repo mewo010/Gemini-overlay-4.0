@@ -51,36 +51,43 @@ def px_room(c, R):
 
 
 def paint_black_hole(p, c, R, accent, aura, clock, think=0.0, glow=1.0, waves=0.0, level=0.0, burst=0.0):
-    """A miniature black hole, drawn from primitives so it stays crisp at every orb size.
+    """A miniature black hole drawn as a flat 2D illustration.
 
-    Layers, back to front: the soft aura (its own colour), a tilted accretion disk whose colours sweep
-    around the hole, a photon ring, then the near-black event horizon with a faint coloured energy core
-    and one hot bead travelling on the disk. `think` (0..1) brightens and speeds everything up while the
-    model is working. `burst` (0..1, 1 = start) drives the opening shockwave and glow flash.
+    Layers, back to front: a soft atmosphere in the aura's own colour, a flat tilted accretion disk, a thin
+    photon ring, a FLAT near-black event horizon (a vertical two-stop gradient, never an offset sphere
+    highlight), a hollow energy core built from crisp concentric rings, the near half of the disk passing in
+    front, and finally the opening shockwave / voice rings. `think` (0..1) brightens and speeds the core up;
+    `burst` (1 -> 0) plays the opening. Depth comes from layering and opacity, not from 3D shading.
     """
     accent = QColor(accent) if QColor(accent).isValid() else QColor("#6c8cf5")
     aura = QColor(aura) if QColor(aura).isValid() else QColor(accent)
-    light = accent.lighter(165)
+    light = accent.lighter(158)
+    pale = accent.lighter(215)
     think = _clamp01(float(think))
     burst = _clamp01(float(burst))
-    flash = burst * burst                                   # glow flash fades quickly
-    breath = 1.0 + 0.035 * math.sin(clock * 1.6)
+    flash = burst * burst
+    breath = 1.0 + 0.03 * math.sin(clock * 1.6)
     room = px_room(c, R)
 
-    # --- atmosphere: a wide, soft aura in its own colour ---
-    ar = min(R * (2.05 + 0.06 * think + 0.18 * flash) * breath, room)
+    # --- atmosphere: a wide, soft aura in its OWN colour (independent of the core) ---
+    ar = min(R * (2.15 + 0.05 * think + 0.16 * flash) * breath, room)
     g = QRadialGradient(c, ar)
-    g.setColorAt(0.00, _rgba(aura, (108 + 44 * think + 70 * flash) * glow))
-    g.setColorAt(0.36, _rgba(aura, (54 + 26 * think + 40 * flash) * glow))
-    g.setColorAt(0.72, _rgba(aura, 17 * glow))
+    g.setColorAt(0.00, _rgba(aura, (52 + 18 * think + 40 * flash) * glow))
+    g.setColorAt(0.44, _rgba(aura, (24 + 12 * think + 24 * flash) * glow))
+    g.setColorAt(0.76, _rgba(aura, 7 * glow))
     g.setColorAt(1.00, _rgba(aura, 0))
     p.setPen(Qt.PenStyle.NoPen); p.setBrush(g); p.drawEllipse(c, ar, ar)
 
-    # --- accretion disk: tilted ellipses stroked with a sweeping colour ---
+    # a faint, even atmosphere edge: a flat ring, not a shaded sphere rim
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(_rgba(aura, 20 * glow), max(0.8, R * 0.045)))
+    p.drawEllipse(c, R * 1.58 * breath, R * 1.58 * breath)
+
+    # --- accretion disk: flat tilted ellipses stroked with a sweeping colour ---
     p.save(); p.translate(c); p.rotate(-16)
-    rx, ry = R * 1.95, R * 0.52
+    rx, ry = R * 1.92, R * 0.46
     boost = think + 0.6 * flash
-    for k, (sc, width, alpha) in enumerate(((1.00, 0.24, 120), (0.83, 0.13, 190), (1.15, 0.07, 60))):
+    for k, (sc, width, alpha) in enumerate(((1.00, 0.19, 115), (0.85, 0.10, 180), (1.13, 0.045, 55))):
         sweep = QConicalGradient(QPointF(0, 0), math.degrees(clock * (0.55 + 1.1 * think) * (1 if k % 2 == 0 else -1)))
         sweep.setColorAt(0.00, _rgba(accent, 0))
         sweep.setColorAt(0.14, _rgba(light, alpha * (0.55 + 0.45 * boost)))
@@ -98,61 +105,79 @@ def paint_black_hole(p, c, R, accent, aura, clock, think=0.0, glow=1.0, waves=0.
     dx, dy = math.cos(ang) * rx * 0.98, math.sin(ang) * ry * 0.98
     tilt = math.radians(-16)
     bx, by = c.x() + dx * math.cos(tilt) - dy * math.sin(tilt), c.y() + dx * math.sin(tilt) + dy * math.cos(tilt)
-    bead = QRadialGradient(QPointF(bx, by), R * 0.16)
-    bead.setColorAt(0, _rgba(QColor(255, 255, 255), 120 + 70 * boost))
-    bead.setColorAt(0.4, _rgba(light, 110))
+    bead = QRadialGradient(QPointF(bx, by), R * 0.14)
+    bead.setColorAt(0, _rgba(QColor(255, 255, 255), 110 + 70 * boost))
+    bead.setColorAt(0.42, _rgba(light, 100))
     bead.setColorAt(1, _rgba(accent, 0))
-    p.setPen(Qt.PenStyle.NoPen); p.setBrush(bead); p.drawEllipse(QPointF(bx, by), R * 0.16, R * 0.16)
+    p.setPen(Qt.PenStyle.NoPen); p.setBrush(bead); p.drawEllipse(QPointF(bx, by), R * 0.14, R * 0.14)
 
-    # --- photon ring: a thin rim plus a brighter arc that turns slowly ---
+    # --- photon ring: one even rim plus a brighter arc that turns slowly ---
     pr = R * 1.02
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(QPen(_rgba(aura, 46 + 30 * think + 40 * flash), max(0.8, R * 0.022)))
+    p.setPen(QPen(_rgba(aura, 48 + 24 * think + 34 * flash), max(0.8, R * 0.02)))
     p.drawEllipse(c, pr, pr)
     rim = QConicalGradient(QPointF(c.x(), c.y()), math.degrees(-clock * 0.8))
-    rim.setColorAt(0.00, _rgba(light, 20))
-    rim.setColorAt(0.18, _rgba(light, 190 + 60 * boost))
-    rim.setColorAt(0.42, _rgba(accent, 120 + 60 * boost))
-    rim.setColorAt(0.70, _rgba(accent, 30))
-    rim.setColorAt(1.00, _rgba(light, 20))
-    p.setPen(QPen(QBrush(rim), max(1.0, R * 0.06), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    rim.setColorAt(0.00, _rgba(light, 24))
+    rim.setColorAt(0.18, _rgba(pale, 200 + 50 * boost))
+    rim.setColorAt(0.42, _rgba(accent, 120 + 50 * boost))
+    rim.setColorAt(0.70, _rgba(accent, 26))
+    rim.setColorAt(1.00, _rgba(light, 24))
+    p.setPen(QPen(QBrush(rim), max(1.0, R * 0.05), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
     p.drawEllipse(c, pr, pr)
 
-    # --- the event horizon: almost black, with a whisper of colour inside ---
-    core = QRadialGradient(QPointF(c.x() - R * 0.26, c.y() - R * 0.30), R * 1.85)
-    core.setColorAt(0.00, QColor(13, 15, 22))
-    core.setColorAt(0.42, QColor(6, 7, 12))
-    core.setColorAt(0.80, QColor(1, 1, 3))
-    core.setColorAt(1.00, QColor(0, 0, 0))
-    p.setPen(Qt.PenStyle.NoPen); p.setBrush(core); p.drawEllipse(c, R, R)
-    inner = QRadialGradient(c, R * 0.72)
-    inner.setColorAt(0, _rgba(accent, 26 + 30 * think + 40 * flash))
-    inner.setColorAt(0.55, _rgba(accent, 10 + 14 * think + 16 * flash))
-    inner.setColorAt(1, _rgba(accent, 0))
-    p.setBrush(inner); p.drawEllipse(c, R * 0.72, R * 0.72)
+    # --- event horizon: a FLAT dark disc (symmetric vertical gradient, no off-centre sphere highlight) ---
+    sy, ey = c.y() - R, c.y() + R
+    flat = QLinearGradient(QPointF(c.x(), sy), QPointF(c.x(), ey))
+    flat.setColorAt(0.00, QColor(12, 14, 20))
+    flat.setColorAt(0.55, QColor(6, 7, 11))
+    flat.setColorAt(1.00, QColor(2, 2, 5))
+    p.setPen(Qt.PenStyle.NoPen); p.setBrush(flat); p.drawEllipse(c, R, R)
+
+    # a faint even inner edge, so the disc reads as a clean 2D shape
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(QPen(_rgba(accent, 55 + 55 * think), max(0.8, R * 0.018)))
-    p.drawEllipse(c, R * 0.995, R * 0.995)
+    p.setPen(QPen(_rgba(light, 30 + 22 * think), max(0.7, R * 0.014)))
+    p.drawEllipse(c, R * 0.992, R * 0.992)
+
+    # --- energy core: one luminous ring around a dark heart (never a bullseye of concentric circles) ---
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    for width, alpha in ((R * 0.16, 40 + 28 * think), (R * 0.075, 54 + 30 * think)):
+        p.setPen(QPen(_rgba(accent, alpha + 30 * flash), max(0.8, width)))
+        p.drawEllipse(c, R * 0.58, R * 0.58)                          # soft two-pass halo
+    halo = QConicalGradient(QPointF(c.x(), c.y()), math.degrees(clock * 26))
+    halo.setColorAt(0.00, _rgba(pale, 190 + 50 * boost))
+    halo.setColorAt(0.28, _rgba(accent, 150 + 40 * boost))
+    halo.setColorAt(0.55, _rgba(accent, 110))
+    halo.setColorAt(0.80, _rgba(pale, 160))
+    halo.setColorAt(1.00, _rgba(pale, 190 + 50 * boost))
+    p.setPen(QPen(QBrush(halo), max(0.9, R * 0.042), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.drawEllipse(c, R * 0.58, R * 0.58)                              # the crisp, slowly turning core
+    # a quiet, even tint inside the ring (no centre hotspot, no extra rings)
+    inner = QRadialGradient(c, R * 0.56)
+    inner.setColorAt(0.00, _rgba(accent, 0))
+    inner.setColorAt(0.55, _rgba(accent, 9 + 9 * think))
+    inner.setColorAt(0.92, _rgba(accent, 20 + 14 * think))
+    inner.setColorAt(1.00, _rgba(accent, 0))
+    p.setPen(Qt.PenStyle.NoPen); p.setBrush(inner); p.drawEllipse(c, R * 0.56, R * 0.56)
 
     # --- the near half of the disk passes IN FRONT of the shadow: that is what makes it a black hole ---
     p.save(); p.translate(c); p.rotate(-16)
     front = QConicalGradient(QPointF(0, 0), math.degrees(clock * (0.55 + 1.1 * think) + 1.6))
-    front.setColorAt(0.00, _rgba(accent, 40))
+    front.setColorAt(0.00, _rgba(accent, 38))
     front.setColorAt(0.18, _rgba(light, 120 + 60 * boost))
-    front.setColorAt(0.40, _rgba(accent, 170 + 50 * boost))
-    front.setColorAt(0.62, _rgba(accent, 40))
-    front.setColorAt(1.00, _rgba(accent, 40))
-    p.setPen(QPen(QBrush(front), max(0.9, R * 0.10), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    front.setColorAt(0.40, _rgba(accent, 165 + 50 * boost))
+    front.setColorAt(0.62, _rgba(accent, 38))
+    front.setColorAt(1.00, _rgba(accent, 38))
+    p.setPen(QPen(QBrush(front), max(0.9, R * 0.09), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
     p.setBrush(Qt.BrushStyle.NoBrush)
     p.drawArc(QRectF(-rx * 0.86, -ry * 0.86, rx * 1.72, ry * 1.72), 180 * 16, 180 * 16)
     p.restore()
 
     # --- opening shockwave: one clean ring leaving the horizon, thinning and fading as it goes ---
     if burst > 0.01:
-        e = _ease_out(1.0 - burst)                          # 0 -> 1 as the burst plays
+        e = _ease_out(1.0 - burst)
         wr = min(R * (1.08 + 1.15 * e), room)
         fade = (1.0 - e) ** 1.6
-        for width, a in ((0.16, 70), (0.05, 190)):         # soft halo + crisp core
+        for width, a in ((0.16, 62), (0.045, 175)):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(_rgba(light, a * fade), max(0.8, R * width * (1.0 - 0.6 * e))))
             p.drawEllipse(c, wr, wr)
@@ -172,7 +197,6 @@ def paint_black_hole(p, c, R, accent, aura, clock, think=0.0, glow=1.0, waves=0.
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(_rgba(aura, (110 - k * 40) * waves), max(1.0, R * (0.07 - k * 0.02))))
             p.drawPath(path)
-
 
 class Orb(QWidget):
     """The small black hole in the chat's top row, tinted with the chat accent so the panel matches the big orb."""

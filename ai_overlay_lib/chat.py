@@ -8,7 +8,7 @@ from .connectors import *
 from .panel import *
 from .orb_animation import should_hover_expand, ORB_CLOCK_RATE
 from .chat_animation import *
-from .ai import (provider_chain, build_body, stream_chat, AIError, trim_history, gemini_model,
+from .ai import (provider_chain, build_body, build_parts, stream_chat, AIError, trim_history, gemini_model,
                  TOTAL_TIMEOUT, MAX_ATTEMPTS, PROVIDER_READY_TIMEOUT)
 
 # ---------- main overlay ----------
@@ -80,7 +80,7 @@ class Overlay(QWidget):
         s.srcl = QLabel(""); s.srcl.setObjectName("src"); s.srcl.setWordWrap(True); s.srcl.hide(); lay.addWidget(s.srcl)
         s.chip = QFrame(); s.chip.setObjectName("chip"); s.chip.hide(); cv = QHBoxLayout(s.chip); cv.setContentsMargins(8, 6, 8, 6); cv.setSpacing(10)
         s.thumb = QLabel(); s.thumb.setFixedSize(84, 52); s.thumb.setObjectName("thumb"); cv.addWidget(s.thumb)
-        ct = QVBoxLayout(); ct.setSpacing(4); cl = QLabel("Asking about the selected area"); cl.setObjectName("chiptitle"); ct.addWidget(cl)
+        ct = QVBoxLayout(); ct.setSpacing(4); s._chip_title = QLabel("Asking about the selected area"); s._chip_title.setObjectName("chiptitle"); ct.addWidget(s._chip_title)
         qrow = QHBoxLayout(); qrow.setSpacing(6)
         for label, prompt, kind in (("Explain", "Explain what is in this area.", "explain"), ("Summarize", "Summarize this area briefly.", "summarize"),
                                     ("Translate", "Translate the text in this area (to English, or to Hebrew if it is already English).", "translate"),
@@ -91,7 +91,9 @@ class Overlay(QWidget):
         cx = QPushButton("✕"); cx.setObjectName("chipx"); cx.setFixedSize(26, 26); cx.setToolTip("Remove the area"); cx.clicked.connect(lambda: s.set_region(None)); cv.addWidget(cx, 0, Qt.AlignmentFlag.AlignTop)
         lay.addWidget(s.chip)
         bot = QHBoxLayout(); s.edit = QLineEdit(); s.edit.setPlaceholderText("Ask anything, or just speak…")
-        s.b_mic = QPushButton("🎤"); s.b_mic.setFixedWidth(40); bot.addWidget(s.edit, 1); bot.addWidget(s.b_mic); lay.addLayout(bot)
+        s.b_att = QPushButton("📎"); s.b_att.setFixedWidth(36); s.b_att.setToolTip("Attach an image file to this message")
+        s.b_mic = QPushButton("🎤"); s.b_mic.setFixedWidth(40)
+        bot.addWidget(s.edit, 1); bot.addWidget(s.b_att); bot.addWidget(s.b_mic); lay.addLayout(bot)
         s.setStyleSheet(overlay_qss(chat_color(s.cfg)))
 
         s.b_x.clicked.connect(s.close_overlay)
@@ -99,7 +101,7 @@ class Overlay(QWidget):
         s.b_sum.clicked.connect(s.summarize); s.b_area.clicked.connect(s.select_area)
         s.b_exp.clicked.connect(s.explain); s.b_tr.clicked.connect(s.translate)
         s.b_scr.toggled.connect(s.on_screen_toggle); s.b_can.clicked.connect(s.show_canvas); s.b_bell.clicked.connect(lambda: s.toggle_drawer())
-        s.b_snd.toggled.connect(s.on_sound_toggle); s.b_mic.clicked.connect(s.mic_clicked)
+        s.b_snd.toggled.connect(s.on_sound_toggle); s.b_mic.clicked.connect(s.mic_clicked); s.b_att.clicked.connect(s.attach_file)
         s.edit.returnPressed.connect(s.submit_text)
         s.partial.connect(s.on_partial); s.finished.connect(s.on_finished); s.heard.connect(s.on_heard)
         s.ai_cur.connect(s.on_ai_cursor); s.gui_sig.connect(lambda fn: fn())
@@ -107,6 +109,8 @@ class Overlay(QWidget):
         s.timer = QTimer(s); s.timer.timeout.connect(s.tick)        # started on open, stopped on close
         s._stream_text = ""; s._stream_dirty = False                  # coalesced repaints while a reply streams
         s._render_timer = QTimer(s); s._render_timer.setSingleShot(True); s._render_timer.timeout.connect(s._flush_stream)
+        s._chat_hv = 0.0; s._hover_m = None; s._hovering = False       # eased chat hover elevation (paint + inner lift)
+        s.last_diag = None                                             # non-sensitive diagnostics of the last attempt
 
         # --- collapsed AI orb state + on-screen explanation layer ---
         s._collapsed = False; s._leave_at = 0.0; s._dragging = False; s._expand_t = 0.0; s._seen_inside = False
@@ -672,6 +676,7 @@ class Overlay(QWidget):
 
     def tick(s):
         if not s.isVisible(): return
+        s._hover_step()
         s.orb.level = s.big.level = s.rec.level; s._tickn += 1
         spk = s.speaker.speaking()                                 # Siri-like rings while the reply is being spoken
         if spk and s.state == "idle": mode = "speaking"
@@ -683,6 +688,51 @@ class Overlay(QWidget):
         if s.state == "listening":
             r = s.rec; now = time.time()
             if (r.spoke and now - r.last_voice > s.cfg["silence"]) or (not r.spoke and now - r.t0 > 8): s.finish_listening()
+
+    # --- chat hover: a subtle, painted elevation that never moves the real window ---
+    def _hover_step(s):
+        """Ease the chat's hover response and lift the panel a few pixels INSIDE its fixed window.
+
+        Only the layout margins change (their total stays constant), so target() is unaffected and the lift can
+        never fight the unfold, the streaming spring or the window's own position. The shadow/halo growth is
+        painted in paintEvent, which is also where the extra elevation is visible.
+        """
+        live = s.isVisible() and not s._collapsed and not s._closing and s._morph is None
+        if live and (QApplication.mouseButtons() & Qt.MouseButton.LeftButton):
+            return                                  # never shift text under a selection drag or a button press
+        over = bool(live and not s.settings_open() and s.rect().contains(s.mapFromGlobal(QCursor.pos())))
+        s._hovering = over
+        target = 1.0 if over else 0.0
+        before = s._chat_hv
+        s._chat_hv = hover_ease(s._chat_hv, target, 0.033)
+        if abs(s._chat_hv - target) < 0.004: s._chat_hv = target
+        if s._chat_hv != before: s.update()
+        if live and s._panel.isVisible():
+            m = hover_margins(s._chat_hv)
+            if m != s._hover_m:
+                s._hover_m = m; s.outer.setContentsMargins(*m)
+        else:
+            s._hover_m = None
+
+    def attach_file(s):
+        """Attach an image file to the next message (works with or without Screen control)."""
+        path, _ = QFileDialog.getOpenFileName(s, "Attach an image", "",
+                                              "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif)")
+        if not path: return
+        try:
+            if os.path.getsize(path) > 25 * 1024 * 1024:
+                s.note.emit("That image is larger than 25 MB - pick a smaller file."); return
+            pix = QPixmap(path)
+        except Exception as ex:
+            s.note.emit(f"Could not read that image ({str(ex)[:80]})."); return
+        if pix.isNull():
+            s.note.emit("That file is not a readable image."); return
+        if max(pix.width(), pix.height()) > 4096:
+            pix = pix.scaled(4096, 4096, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        s.region_rect = None
+        s.set_region(pix, title="Image attached to this message")
+        if s.isVisible() and not s._collapsed: s.expand(activate=True)
+        s.set_state("idle", "Image attached - ask your question")
 
     # --- AI cursor ---
     def _refresh_screens(s):
@@ -734,7 +784,7 @@ class Overlay(QWidget):
         if not on: s.ai_cursor_hide()
         if on:
             s._refresh_screens()
-            s.set_region(None)
+            # An attached image is NOT cleared: Screen control and a manual attachment can be used together.
             s.set_state("idle", "Screen control ON - I can see and control your screen" + ("" if pyautogui else " (install pyautogui!)"))
 
     def snap_screen(s, cb):
@@ -828,18 +878,18 @@ class Overlay(QWidget):
             if s.cfg.get("listen_mode", "manual") == "auto": s.start_listening()
             return
         s.region_rect = rect
-        s.b_scr.blockSignals(True); s.b_scr.setChecked(False); s.b_scr.blockSignals(False)
         s.expand(activate=True)
         s.set_region(pix); force_foreground(s); s.edit.setFocus()                    # ready to type right away (no auto-listening)
         s.set_state("idle", "Area selected. Type your question, or tap a quick action.")
 
-    def set_region(s, pix):
+    def set_region(s, pix, title="Asking about the selected area"):
         s.region = pix
         if pix is None:
             s.region_rect = None
             s.b_area.setText("Select area"); s.chip.hide(); s.edit.setPlaceholderText("Ask anything, or just speak…")
             if s.isVisible() and not s._closing and not s._collapsed and s.out.isHidden(): s.run(s.target(s.want_h()), None, None, 180)
             return
+        s._chip_title.setText(title)
         s.b_area.setText("Area ✓"); s.chip.show(); s.edit.setPlaceholderText("Ask about the selected area…")
         s.thumb.setPixmap(pix.scaled(84, 52, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         if s.isVisible() and not s._closing and not s._collapsed: s.run(s.target(s.want_h()), None, None, 200)
@@ -898,7 +948,7 @@ class Overlay(QWidget):
         origin = QPointF(o.x() + o.width() / 2.0 - g.x(), o.y() + o.height() / 2.0 - g.y())
         paint_bloom(p, origin, s.size(), accent, s._bloom)
         p.setOpacity(alpha)
-        paint_panel_frame(p, r, rad, accent)
+        paint_panel_frame(p, r, rad, accent, hover=(0.0 if ghost else s._chat_hv))
         if ghost: paint_ghost_surface(p, r, rad, surf)
         p.setOpacity(1.0)
         if live and s._ghost_fx[2] > 0.003:                        # the orb itself, dissolving into / condensing out of the surface
@@ -920,7 +970,8 @@ class Overlay(QWidget):
             if fa: s.req += 1; s.run_fast(fa, text); return                    # instant, no model round-trip
         if s.b_scr.isChecked():                                    # live mode: always a fresh screenshot
             s.set_state("thinking", "Looking at your screen…")
-            s.snap_screen(lambda pix: s.ask(text=text, audio=audio, pix=pix, screen=True))
+            # A manually attached image travels WITH the fresh screen capture: the two never replace each other.
+            s.snap_screen(lambda pix: s.ask(text=text, audio=audio, pix=pix, screen=True, attach=s.region))
         else:
             s.ask(text=text, audio=audio, pix=s.region)
 
@@ -928,8 +979,12 @@ class Overlay(QWidget):
         """Eligible providers exactly in the order shown in Settings (the single priority source)."""
         return provider_chain(s.cfg["providers"])
 
-    def system_prompt(s, kind, screen, img):
-        """`img` may be a (width, height) tuple: the screenshot only needs encoding in the worker thread."""
+    def system_prompt(s, kind, screen, img, attach=None):
+        """`img` may be a (width, height) tuple: the screenshot only needs encoding in the worker thread.
+
+        `attach` is set when the user attached their own image as well, which is a different source from the
+        live screen capture; the prompt names both so the model can compare them without mixing them up.
+        """
         sp = SYSTEM_BASE
         persona = PERSONAS.get(s.cfg.get("voice_persona", "default"), PERSONAS["default"])[1]
         if persona: sp += " Personality: " + persona + " Keep it light and short; it changes only your wording, never accuracy, action blocks, or what you report about results."
@@ -941,8 +996,15 @@ class Overlay(QWidget):
             sp += "\nWhen the user does not name a music service, use: " + str(s.cfg.get("music_service", "spotify")) + "."
             if screen and img is not None:
                 iw, ih = img if isinstance(img, tuple) else (img.width(), img.height())
-                sp += (f"\n\nScreen control: ON. The attached screenshot is {iw}x{ih} px with a labelled red coordinate grid; "
+                sp += (f"\n\nScreen control: ON. The screen capture is {iw}x{ih} px with a labelled red coordinate grid; "
                        "all x,y values use that pixel space. Aim for the centre of the target.")
+                if attach is not None:
+                    sp += (" The user ALSO attached their own image (the image labelled as the user's attachment). "
+                           "That image is NOT the screen: compare the two when asked, never use its pixel coordinates "
+                           "for clicks, and never describe it as the current screen.")
+            elif attach is not None:
+                sp += ("\n\nThe user attached an image with this message. It is not a live screen capture and there "
+                       "is no screen control: describe/read the attached image only.")
             elif s.b_scr.isChecked():       # the real toggle, not whether this particular message carries a screenshot
                 sp += "\n\nScreen control: ON, but no screenshot is attached to this message. Use observe {} when you need to see the screen."
             else:
@@ -951,15 +1013,16 @@ class Overlay(QWidget):
         if mem: sp += "\n\nLong-term memory about the user (persists across sessions):\n" + mem
         return sp + "\n\nCurrent date/time: " + time.strftime("%A %d %B %Y, %H:%M")
 
-    def ask(s, text=None, audio=None, pix=None, screen=False, kind="chat", auto=False):
+    def ask(s, text=None, audio=None, pix=None, screen=False, kind="chat", auto=False, attach=None):
         if s.rec.stream: s.rec.stop()
         if not auto: s.speaker.stop(); s.step = 0; s.stop_ev.clear(); s.recoveries = 0; s.fail_streak = False; s.exec_lines = []; s._exec_render()
         s._last_auto = auto; s.req += 1; rid = s.req; provs = s.providers(); s._answer_with = ""
         if not provs:
             s.set_state("idle", "No provider"); s.partial.emit(rid, "⚠️ Add a provider + API key in ⚙ Settings → Providers."); return
-        # Copy the pixmap once on the GUI thread, then scale/grid/encode in the worker: a 4K screenshot
+        # Copy the pixmaps once on the GUI thread, then scale/grid/encode in the worker: a 4K screenshot
         # used to block the UI while it was smoothly resized and base64-encoded.
         img = (pix.toImage() if hasattr(pix, "toImage") else pix) if pix is not None else None
+        att = (attach.toImage() if hasattr(attach, "toImage") else attach) if attach is not None else None
         img_size = None
         if img is not None:
             iw = min(img.width(), 1280); ih = max(1, round(img.height() * iw / max(1, img.width())))
@@ -973,9 +1036,10 @@ class Overlay(QWidget):
             s._map = {"mode": "region", "rect": QRect(s.region_rect), "iw": max(1, img_size[0]), "ih": max(1, img_size[1])}
         note = text or "(spoken question)"
         if img is not None: note += " [screen attached]"
+        if att is not None: note += " [image attached]"
         s.pending = {"role": "user", "content": note}; s.reply = ""; s.kind = kind
-        req = dict(text=text, audio=audio, img=img, kind=kind, screen=bool(screen),
-                   history=trim_history(s.messages), system=s.system_prompt(kind, screen, img_size))
+        req = dict(text=text, audio=audio, img=img, attach=att, kind=kind, screen=bool(screen),
+                   history=trim_history(s.messages), system=s.system_prompt(kind, screen, img_size, att))
         s.set_state("thinking", "Thinking…")
         threading.Thread(target=s.worker, args=(rid, req, provs), daemon=True).start()
         # A request can legitimately use one pre-response budget per provider before the last one gets the
@@ -1001,8 +1065,21 @@ class Overlay(QWidget):
                 try: s.partial.emit(rid, f"⚠️ Internal error: {str(ex)[:180]}")
                 finally: s.finished.emit(rid, False)
 
+    @staticmethod
+    def _diag_text(d):
+        """A compact, key-free summary of one provider's attempts (ids, status codes and timings only)."""
+        a = (d or {}).get("attempts") or []
+        last = a[-1] if a else {}
+        bits = [str((d or {}).get("name") or "provider")]
+        if last.get("status") is not None: bits.append("HTTP " + str(last["status"]))
+        if last.get("timeout"): bits.append("timeout " + str(last["timeout"]))
+        bits.append(str(last.get("kind") or (d or {}).get("error_kind") or "failed"))
+        bits.append(f"{len(a)} attempt" + ("s" if len(a) != 1 else ""))
+        if (d or {}).get("total_ms") is not None: bits.append(f"{d['total_ms']} ms")
+        return " · ".join(bits)
+
     def worker_run(s, rid, req, provs):
-        errs = []; text, audio = req["text"], req["audio"]; kind = req.get("kind", "chat")
+        errs = []; diags = []; text, audio = req["text"], req["audio"]; kind = req.get("kind", "chat")
         if audio:      # speech -> text when needed: Whisper API if configured, else Windows' built-in recognizer, else send the audio to a model that takes audio
             remote = s.cfg["stt_mode"] == "transcribe" and s.cfg["stt_key"]; native = any(p.get("audio") for p in provs)
             if remote or not native:
@@ -1016,7 +1093,9 @@ class Overlay(QWidget):
                     if not native: s.partial.emit(rid, f"⚠️ I couldn't turn your speech into text ({str(ex)[:120]}). Type your request, or add a speech-to-text key in Settings → Voice."); s.finished.emit(rid, False); return
                     errs.append(f"Speech-to-text: {ex} (sending raw audio instead)")
         img = prep_image(req["img"], grid=req.get("screen")) if req["img"] is not None else None
+        att = prep_image(req.get("attach")) if req.get("attach") is not None else None
         b64 = img_to_b64(img) if img is not None else None
+        att64 = img_to_b64(att) if att is not None else None
         a64 = base64.b64encode(audio).decode() if audio else None
         chunker = Chunker(s.speaker.say) if s.speaker.enabled() else None
         clean = (lambda t: strip_board(strip_actions(t))) if kind in BOARD_KINDS else strip_actions
@@ -1025,15 +1104,13 @@ class Overlay(QWidget):
             if rid != s.req: return
             name = p["name"]
             label = f"{name} (provider {i}/{n})"
-            if b64 and not p.get("vision", True):
+            if (b64 or att64) and not p.get("vision", True):
                 s.usage.err(p, "no image support"); errs.append(f"{name} (provider {i}/{n}): no image support")
                 continue
             if a64 and not p.get("audio", False):
                 s.usage.err(p, "no audio support"); errs.append(f"{name} (provider {i}/{n}): no audio support")
                 continue
-            parts = [{"type": "text", "text": text or "Answer the user's spoken request in the attached audio."}]
-            if b64: parts.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}})
-            if a64: parts.append({"type": "input_audio", "input_audio": {"data": a64, "format": "wav"}})
+            parts = build_parts(text, screen_b64=b64, attach_b64=att64, audio_b64=a64)
             # Short voice questions do not need the default reasoning budget. Only Gemini is downgraded
             # (its thinking tokens are billed as output); long requests, screen control and whiteboards
             # keep exactly the effort the user chose.
@@ -1086,13 +1163,17 @@ class Overlay(QWidget):
             def failed():
                 return list(dict.fromkeys(e.split(':')[0] for e in errs if not e.startswith('Speech')))
 
+            dg = {}
             try:
                 acc = stream_chat(p, body, headers, on_delta=on_delta, on_first=on_first, on_open=opened,
                                   stop=lambda: rid != s.req or s.stop_ev.is_set(), cut_at=cut, usage_out=usage,
                                   effort=peffort, on_retry=retry, max_attempts=attempts,
-                                  pre_response_timeout=ready)
+                                  pre_response_timeout=ready, diag=dg)
+                s.last_diag = dg
             except AIError as ex:
                 if rid != s.req: return
+                s.last_diag = dg
+                if dg: diags.append(dg)
                 s.usage.err(p, ex.message)
                 if ex.status == 429: s.usage.limited(p, ex.message)
                 if ex.partial:                                        # keep what arrived, explain the cut
@@ -1117,7 +1198,9 @@ class Overlay(QWidget):
             s.usage.err(p, "empty response")
             errs.append(f"{name} (provider {i}/{n}): empty response")
         if rid != s.req: return
-        s.partial.emit(rid, "⚠️ " + "\n\n".join(errs or ["No provider answered."])); s.finished.emit(rid, False)
+        msg = "⚠️ " + "\n\n".join(errs or ["No provider answered."])
+        if diags: msg += "\n\nDiagnostics: " + "; ".join(s._diag_text(d) for d in diags)
+        s.partial.emit(rid, msg); s.finished.emit(rid, False)
 
     def on_served(s, rid, txt):
         if rid != s.req: return

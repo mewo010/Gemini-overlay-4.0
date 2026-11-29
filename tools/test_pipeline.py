@@ -234,6 +234,29 @@ ov, got = worker_case([A, B], auth_then_ok)
 check("an authentication error falls through without retrying A",
       got["calls"] == ["Gemini A", "Gemini B"] and ov.usage.d["cfg-a"]["errors"] == 1, (got["calls"], ov.usage.d))
 
+# every configuration keeps its OWN key and model in the request headers
+ov = overlay([A, B]); ov.req = 1; seen = []
+real = chat.stream_chat
+def keyed(p, body, headers, **kw):
+    seen.append((p["name"], headers.get("Authorization"), body.get("model")))
+    if p["name"] == "Gemini A": raise AIError("invalid key", status=401)
+    kw["on_open"]({}); kw["on_first"](); kw["on_delta"]("ok"); return "ok"
+try:
+    chat.stream_chat = keyed
+    ov.worker_run(1, dict(text="hi", audio=None, img=None, kind="chat", screen=False, history=[], system="s"), [dict(A, model="model-a"), dict(B, model="model-b")])
+finally:
+    chat.stream_chat = real
+check("each configuration sends its own key and model",
+      seen == [("Gemini A", "Bearer a", "model-a"), ("Gemini B", "Bearer b", "model-b")], seen)
+
+# a Settings save is visible on the next request (no cached provider list)
+ov = overlay([A, B])
+check("providers are read in the saved order", [p["name"] for p in ov.providers()] == ["Gemini A", "Gemini B"])
+ov.cfg["providers"] = [dict(B)]
+check("removing a configuration applies on the next request", [p["name"] for p in ov.providers()] == ["Gemini B"])
+ov.cfg["providers"] = [dict(B), dict(A)]
+check("reordering the list immediately becomes the new priority", [p["name"] for p in ov.providers()] == ["Gemini B", "Gemini A"])
+
 # Groq at the top must be named, not Gemini
 G = {"id": "cfg-g", "name": "Groq", "enabled": True, "key": "g", "model": "m", "url": BASE + "/ok", "vision": False, "audio": False}
 ov, got = worker_case([G, A], ok)
@@ -313,6 +336,14 @@ ov = overlay([A])
 ov.open_overlay(listen=False, full=True); QTest.qWait(200)
 ov.expand(); QTest.qWait(650)
 check("chat expands to the final surface", (not ov._ghost) and ov._panel.isVisible())
+
+# the chat hover response must not move the window or block typing
+ov.edit.setFocus(); QTest.keyClicks(ov.edit, "typed")
+check("typing works while the hover animation exists", ov.edit.text() == "typed", ov.edit.text())
+geo = ov.geometry(); ov._chat_hv = 1.0; ov._hover_step(); QTest.qWait(80)
+check("the hover lift never moves the real window", ov.geometry() == geo, (geo, ov.geometry()))
+m = ov.outer.contentsMargins()
+check("hover keeps the layout's total margins, so the window target is stable", m.top() + m.bottom() == 32, (m.top(), m.bottom()))
 ov.collapse(force=True); QTest.qWait(600)
 check("chat folds back to the orb", ov._collapsed and ov.big.anim.isActive())
 ov.close_overlay()
