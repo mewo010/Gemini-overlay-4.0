@@ -221,6 +221,7 @@ class AIOrb(QWidget):
         s.appear = 1.0                               # eased 0..1 fade/scale-in
         s.burst = 0.0                                # 1 -> 0 while the opening burst plays
         s._open_t = 1.0; s._last = None
+        s.skip_open = False                          # set by the chat when it hands the orb back: no opening burst
         c = QColor(color); s.color = c if c.isValid() else QColor("#6c8cf5")
         a = QColor(aura) if aura and QColor(aura).isValid() else QColor(s.color)
         s.aura = a
@@ -262,7 +263,10 @@ class AIOrb(QWidget):
     def showEvent(s, e):
         super().showEvent(e)
         s._last = None
-        s.play_open()                                # every time the orb shows, it opens nicely
+        if s.skip_open:                              # the chat just folded into this orb: continue seamlessly
+            s.skip_open = False; s.appear = 1.0; s.burst = 0.0; s._open_t = 1.0
+        else:
+            s.play_open()                            # every time the orb shows, it opens nicely
         if not s.anim.isActive(): s.anim.start(ORB_FRAME_MS)
 
     def hideEvent(s, e):

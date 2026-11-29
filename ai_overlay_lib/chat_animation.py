@@ -1,21 +1,39 @@
-"""Chat expansion animation: the unfold/fold geometry, its easing and the surface it paints.
+"""Chat animation: the orb -> chat unfold, the chat -> orb fold, and the spring that follows a growing reply.
 
-The overlay owns the window; this module owns the motion. Keeping the curve, the frame maths and the
-ghost-surface painting together makes the opening/closing transition testable without a live overlay,
-and lets the orb animation stay completely independent of it.
+The overlay owns the window; this module owns the motion. Keeping the curves, the frame maths and the painting
+together makes the transitions testable without a live overlay, and keeps the orb's own animation independent.
+
+How it works
+------------
+* The chat is ONE continuous surface. It is born from the orb's event horizon (a small circle at the orb's centre),
+  grows out of the nearest corner and glides into its docked spot as a single motion. The orb itself is painted on
+  top and dissolves into the surface, so the hand-off has no flash, no blank frame and no disc popping in.
+* The window just follows the surface (surface + a margin for the halo). The surface keeps sub-pixel positions,
+  so edges move smoothly instead of snapping from pixel to pixel.
+* Collapsing is the same motion the other way round and ends with the orb fading in on top of the shrinking
+  surface, so the real orb can take over without a visible swap.
+* Height changes while a reply streams use a critically damped spring (`smooth_damp`) that keeps its velocity when
+  the target moves, so a growing reply flows instead of restarting an animation every few tokens.
 """
+import math
 from dataclasses import dataclass
 
 from .core import *
 from .panel import PANEL_RADIUS
+from .orb_animation import paint_black_hole
+from PyQt6.QtWidgets import QGraphicsOpacityEffect
 
-OPEN_MS = 520                 # orb -> chat
-CLOSE_MS = 340                # chat -> orb
-SETTLE_MS = 220               # small height changes while a reply streams in
+OPEN_MS = 560                 # orb -> chat
+CLOSE_MS = 360                # chat -> orb (or away)
+FADE_MS = 190                 # the real controls fade in over the finished surface
+BLOOM_MS = 560                # light spilling out of the orb while the chat unfolds
+SETTLE_TIME = 0.17            # spring "smooth time" (s) for height changes while a reply streams in
+SETTLE_MS = 220               # kept for callers that pass a nominal duration
 GROW_END = 0.78               # the surface finishes unfolding here ...
-GLIDE_START = 0.22            # ... while the sideways glide already blends in (one flowing path, no stages)
-REMNANT_END = 0.42            # how long the orb's own light lingers at the origin
-BLOOM_MS = 520
+GLIDE_START = 0.20            # ... while the sideways glide already blends in (one flowing path, no stages)
+PANEL_MARGIN = 16             # window margin around the panel (halo + shadow live here)
+ORB_FADE_END = 0.34           # the orb has dissolved into the surface by this point of the unfold
+ORB_SCALE_MIN = 0.72          # the orb contracts slightly as it hands over
 
 
 def _c01(t): return max(0.0, min(1.0, t))
@@ -27,6 +45,9 @@ def ease_out_quint(t): t = _c01(t); return 1.0 - (1.0 - t) ** 5
 def ease_out_quart(t): t = _c01(t); return 1.0 - (1.0 - t) ** 4
 
 
+def ease_out_cubic(t): t = _c01(t); return 1.0 - (1.0 - t) ** 3
+
+
 def ease_in_out(t): t = _c01(t); return t * t * (3.0 - 2.0 * t)
 
 
@@ -35,54 +56,82 @@ def smootherstep(t):
     t = _c01(t); return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 
 
+def smooth_damp(cur, target, vel, smooth_time, dt):
+    """Critically damped spring step (no overshoot, velocity-continuous when the target moves). -> (value, velocity)."""
+    smooth_time = max(1e-4, smooth_time)
+    omega = 2.0 / smooth_time
+    x = omega * dt
+    k = 1.0 / (1.0 + x + 0.48 * x * x + 0.235 * x * x * x)
+    change = cur - target
+    temp = (vel + omega * change) * dt
+    vel = (vel - omega * temp) * k
+    return target + (change + temp) * k, vel
+
+
 @dataclass
 class MorphFrame:
     p: float
-    x: float
-    y: float
-    w: float
-    h: float
+    x: float; y: float; w: float; h: float      # the surface, in global coordinates (floats: sub-pixel smooth)
     radius: float
-    inset: float
+    alpha: float                                # opacity of the surface + its halo
+    orb_k: float                                # opacity of the orb painted on top (0 = none)
+    orb_scale: float
 
-    def rect(self):
-        # Snap the EDGES to pixels, not x/w separately: the surface then never jitters by a pixel
-        # while it grows (rounding width and position independently makes edges wobble).
-        x0, y0 = int(round(self.x)), int(round(self.y))
-        x1, y1 = int(round(self.x + self.w)), int(round(self.y + self.h))
-        return QRect(x0, y0, max(1, x1 - x0), max(1, y1 - y0))
+    def surface(self):
+        return QRectF(self.x, self.y, self.w, self.h)
+
+    def window(self, margin=PANEL_MARGIN, orb_rect=None):
+        """The smallest window that holds the surface and its halo (plus the orb's own window while it is visible).
+
+        Edges are rounded as EDGES (not x and width separately), so the window never wobbles by a pixel."""
+        x0, y0 = int(round(self.x - margin)), int(round(self.y - margin))
+        x1, y1 = int(round(self.x + self.w + margin)), int(round(self.y + self.h + margin))
+        r = QRect(x0, y0, max(1, x1 - x0), max(1, y1 - y0))
+        if orb_rect is not None and self.orb_k > 0.01: r = r.united(orb_rect)
+        return r
 
 
-def compute_morph(p, a, b, outward):
-    """One frame of the unfold.
+def _lerp(a, b, t): return a + (b - a) * t
 
-    Outward: the surface grows from the orb's nearest corner - height first and a touch ahead of width, so it
-    reads as unfolding - while it glides toward its final spot as ONE continuous motion (the two curves
-    overlap and both ease to a complete stop). Inward: the matching, slightly quicker fold.
+
+def compute_morph(p, a, b, outward, orb=True):
+    """One frame of the transition between two surfaces given as (x, y, w, h) tuples.
+
+    Outward (a = the orb's core, b = the final panel): the surface grows from the core's nearest corner - height
+    first and a touch ahead of width, so it reads as unfolding - while it glides toward its final spot as ONE
+    continuous motion (the two curves overlap and both come to a complete stop). The orb dissolves into it.
+
+    Inward (a = the panel, b = the orb's core): the matching, slightly quicker fold; with `orb` the orb fades
+    back in on top of it for the hand-over. Without `orb` (closing the overlay) the window's own fade is used.
     """
     p = _c01(float(p))
+    ax, ay, aw, ah = a; bx, by, bw, bh = b
     if outward:
-        grow = ease_out_quart(min(1.0, p / GROW_END))           # responsive start, soft landing
-        grow = grow * 0.55 + smootherstep(min(1.0, p / GROW_END)) * 0.45
+        if p >= 1.0:
+            return MorphFrame(1.0, bx, by, bw, bh, float(PANEL_RADIUS), 1.0, 0.0, 1.0)
+        g = min(1.0, p / GROW_END)
+        grow = ease_out_quart(g) * 0.55 + smootherstep(g) * 0.45        # responsive start, soft landing
         glide = smootherstep((p - GLIDE_START) / (1.0 - GLIDE_START))
-        gw = grow * (0.60 + 0.40 * grow)                         # width trails height slightly
-        w = a.width() + (b.width() - a.width()) * gw
-        h = a.height() + (b.height() - a.height()) * grow
-        ax = a.right() - w + 1 if b.center().x() < a.center().x() else float(a.left())
-        ay = a.bottom() - h + 1 if b.center().y() < a.center().y() else float(a.top())
-        x = ax + (b.x() - ax) * glide
-        y = ay + (b.y() - ay) * glide
-        inset = 16 * smootherstep(min(1.0, p / 0.45))            # content margin eases in with the surface
-        radius = a.width() / 2 + (PANEL_RADIUS - a.width() / 2) * ease_out_quint(min(1.0, p / 0.80))
-    else:
-        e = smootherstep(p)
-        w = a.width() + (b.width() - a.width()) * e
-        h = a.height() + (b.height() - a.height()) * e
-        x = a.x() + (b.x() - a.x()) * e
-        y = a.y() + (b.y() - a.y()) * e
-        inset = 16 * (1.0 - smootherstep(p / 0.55))
-        radius = a.width() / 2 + (b.width() / 2 - a.width() / 2) * e
-    return MorphFrame(p, x, y, w, h, radius, inset)
+        gw = grow * (0.60 + 0.40 * grow)                                 # width trails height slightly
+        w = _lerp(aw, bw, gw); h = _lerp(ah, bh, grow)
+        right_anchored = bx + bw / 2.0 < ax + aw / 2.0
+        bottom_anchored = by + bh / 2.0 < ay + ah / 2.0
+        sx = (ax + aw - w) if right_anchored else ax
+        sy = (ay + ah - h) if bottom_anchored else ay
+        x = _lerp(sx, bx, glide); y = _lerp(sy, by, glide)
+        radius = _lerp(aw / 2.0, PANEL_RADIUS, ease_out_quint(p / 0.80))
+        if orb:
+            d = smootherstep(p / ORB_FADE_END)
+            return MorphFrame(p, x, y, w, h, radius, smootherstep(p / 0.14), 1.0 - d, _lerp(1.0, ORB_SCALE_MIN, d))
+        return MorphFrame(p, x, y, w, h, radius, 1.0, 0.0, 1.0)
+    e = smootherstep(p)
+    x, y, w, h = _lerp(ax, bx, e), _lerp(ay, by, e), _lerp(aw, bw, e), _lerp(ah, bh, e)
+    radius = _lerp(PANEL_RADIUS, bw / 2.0, e)
+    if orb:
+        d = smootherstep((p - 0.45) / 0.55)
+        alpha = 1.0 - smootherstep((p - 0.80) / 0.20)
+        return MorphFrame(p, x, y, w, h, radius, alpha, d, _lerp(ORB_SCALE_MIN, 1.0, d))
+    return MorphFrame(p, x, y, w, h, radius, 1.0, 0.0, 1.0)
 
 
 def _alpha(color, alpha):
@@ -90,7 +139,8 @@ def _alpha(color, alpha):
 
 
 def paint_panel_frame(painter, rect, radius, accent):
-    """The faint accent halo + soft shadow that make the panel read as the orb's light."""
+    """The faint accent halo + soft shadow that make the panel read as the orb's light (scaled by painter opacity)."""
+    rect = QRectF(rect)
     painter.setPen(Qt.PenStyle.NoPen)
     for i in range(6, 0, -1):
         painter.setBrush(_alpha(accent, 20 * (1 - (i - 1) / 6) ** 2))
@@ -102,12 +152,13 @@ def paint_panel_frame(painter, rect, radius, accent):
 
 def paint_ghost_surface(painter, rect, radius, surface):
     """Exactly the surface #panel is styled with, painted at the interpolated size during the morph."""
+    rect = QRectF(rect)
     fill = QLinearGradient(rect.topLeft(), rect.bottomLeft())
     fill.setColorAt(0, surface["top"]); fill.setColorAt(1, surface["bot"])
-    rad = min(float(radius), rect.height() / 2, rect.width() / 2)
+    rad = max(0.0, min(float(radius), rect.height() / 2, rect.width() / 2))
     painter.setBrush(fill); painter.setPen(Qt.PenStyle.NoPen); painter.drawRoundedRect(rect, rad, rad)
     painter.setBrush(Qt.BrushStyle.NoBrush); painter.setPen(QPen(surface["edge"], 1))
-    painter.drawRoundedRect(rect, rad, rad)
+    painter.drawRoundedRect(rect.adjusted(.5, .5, -.5, -.5), max(0.0, rad - .5), max(0.0, rad - .5))
 
 
 def paint_bloom(painter, origin, size, accent, bloom):
@@ -123,17 +174,33 @@ def paint_bloom(painter, origin, size, accent, bloom):
     painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(g); painter.drawEllipse(c, rad, rad)
 
 
-def paint_orb_remnant(painter, origin, width, aura, k):
-    """The orb's aura lingering where the surface emerges; k fades from 1 to 0 early in the unfold."""
-    if k <= 0: return
-    k = smootherstep(k)                                          # no hard cut when it disappears
-    r = max(24.0, width * 0.34)
-    g = QRadialGradient(QPointF(origin), r)
-    g.setColorAt(0, _alpha(aura, 105 * k))
-    g.setColorAt(0.55, _alpha(aura, 34 * k))
-    g.setColorAt(1, _alpha(aura, 0))
-    painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(g)
-    painter.drawEllipse(QPointF(origin), r, r)
+def paint_orb_handoff(painter, center, radius, accent, aura, clock, k, scale, think=0.0, glow=1.0):
+    """The real orb, painted over the morphing surface: it dissolves into the chat (or condenses back out of it).
+
+    It uses the very same painter as the collapsed orb, with the orb's own clock and state, so the hand-over
+    between the painted copy and the live widget is seamless."""
+    if k <= 0.003: return
+    painter.save()
+    painter.setOpacity(painter.opacity() * _c01(k))
+    painter.translate(center); painter.scale(scale, scale); painter.translate(-center.x(), -center.y())
+    paint_black_hole(painter, center, radius, accent, aura, clock, think=think, glow=glow)
+    painter.restore()
+
+
+def fade_panel_in(widget, parent, ms=FADE_MS, done=None):
+    """Fade a widget in with a temporary opacity effect. Returns the animation (the caller keeps/stops it)."""
+    eff = QGraphicsOpacityEffect(widget); eff.setOpacity(0.0); widget.setGraphicsEffect(eff)
+    a = QVariantAnimation(parent); a.setStartValue(0.0); a.setEndValue(1.0); a.setDuration(ms)
+    a.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+    def step(v):
+        try: eff.setOpacity(float(v))
+        except RuntimeError: pass                                # the effect was already released
+
+    a.valueChanged.connect(step)
+    if done: a.finished.connect(done)
+    a.start()
+    return a
 
 
 __all__ = [n for n in globals() if not n.startswith('__')]

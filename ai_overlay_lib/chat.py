@@ -6,7 +6,7 @@ from .voice import *
 from .widgets import *
 from .connectors import *
 from .panel import *
-from .orb_animation import should_hover_expand
+from .orb_animation import should_hover_expand, ORB_CLOCK_RATE
 from .chat_animation import *
 from .ai import (provider_chain, build_body, stream_chat, AIError, trim_history, gemini_model,
                  TOTAL_TIMEOUT, MAX_ATTEMPTS, PROVIDER_READY_TIMEOUT)
@@ -112,8 +112,10 @@ class Overlay(QWidget):
         s._collapsed = False; s._leave_at = 0.0; s._dragging = False; s._expand_t = 0.0; s._seen_inside = False
         s._think_from_open = False; s._bloom = 0.0; s._bloom_anim = None
         s._ghost = False                                                    # the panel surface painted while it is still growing
-        s._unfold_p = 1.0; s._unfold_rad = PANEL_RADIUS; s._ghost_inset = 16   # live unfold progress / corner radius / inset
-        s._unfold_dir = 1                                                       # 1 = growing out of the orb, -1 = folding back
+        s._morph = None; s._ghost_rect = None; s._ghost_fx = None; s._surface_g = None   # live unfold state (see morph())
+        s._fade = None; s._deferred_rect = None                             # content fade-in / a resize asked for mid-unfold
+        s._settle = QTimer(s); s._settle.setTimerType(Qt.TimerType.PreciseTimer); s._settle.timeout.connect(s._settle_tick)
+        s._settle_goal = None; s._settle_pos = None; s._settle_vel = None; s._settle_t = 0.0
         s.board = None; s.region_rect = None; s._map = None
         s.outer = outer
         s.big = AIOrb(orb_window(s.cfg), orb_color(s.cfg), aura_color(s.cfg))
@@ -205,7 +207,7 @@ class Overlay(QWidget):
         if s._closing: return                                        # mid-close: keep the exit quiet
         if s._collapsed:
             s._cancel_run()                                          # a leftover grow/shrink must not move the orb
-            s._ghost = False
+            s._end_ghost()
             s.outer.setContentsMargins(0, 0, 0, 0); s._min_for(True)
             s.collapsed.show(); s._panel.hide()
             s.setGeometry(s.orb_rect())
@@ -232,7 +234,7 @@ class Overlay(QWidget):
         s.close_overlay(); QTimer.singleShot(260, s.open_settings.emit)     # open AFTER the click is fully finished and the overlay is gone
 
     # --- collapsed orb <-> full panel ---
-    def bloom(s, ms=520):
+    def bloom(s, ms=BLOOM_MS):
         """A soft accent halo that spreads from the orb as the chat grows out of it (fades out by itself)."""
         if s._bloom_anim is not None:
             try: s._bloom_anim.stop(); s._bloom_anim.deleteLater()
@@ -246,23 +248,75 @@ class Overlay(QWidget):
     def _set_bloom(s, v):
         s._bloom = max(0.0, min(1.0, v)); s.update()
 
-    def _morph_frame(s, p, a, b, outward):
-        """One frame of the unfold, computed by the dedicated chat animation module."""
-        f = compute_morph(p, a, b, outward)
-        s._unfold_p, s._unfold_rad, s._ghost_inset = f.p, f.radius, f.inset
-        s.setGeometry(f.rect())
+    # --- ghost / fade bookkeeping ---
+    def _end_ghost(s):
+        """Stop painting the transition surface (and any content fade) - the real panel / orb takes over."""
+        s._stop_fade()
+        s._ghost = False; s._ghost_rect = None; s._ghost_fx = None; s._surface_g = None
+
+    def _stop_fade(s):
+        a, s._fade = s._fade, None
+        if a is None: return
+        try: a.stop(); a.deleteLater()
+        except Exception: pass
+        try: s._panel.setGraphicsEffect(None)
+        except Exception: pass
+
+    def _fade_in_panel(s):
+        """The controls fade in over the finished surface (which keeps painting beneath), instead of popping in."""
+        s._stop_fade()
+        s._fade = fade_panel_in(s._panel, s, FADE_MS, s._fade_done)
+
+    def _fade_done(s):
+        s._fade = None
+        try: s._panel.setGraphicsEffect(None)
+        except Exception: pass
+        s._end_ghost(); s.update()
+
+    # --- the orb <-> chat morph ---
+    def _orb_core(s):
+        """The orb's event horizon in global coordinates: where the surface is born and where it ends."""
+        o = s.orb_rect(); R = s.big.width() * 0.23 * 0.96
+        cx, cy = o.x() + o.width() / 2.0, o.y() + o.height() / 2.0
+        return (cx - R, cy - R, 2 * R, 2 * R)
+
+    @staticmethod
+    def _panel_of(rect):
+        m = PANEL_MARGIN
+        return (float(rect.x() + m), float(rect.y() + m), float(rect.width() - 2 * m), float(rect.height() - 2 * m))
+
+    def _morph_frame(s, p):
+        """One frame: the surface from compute_morph, the window that holds it, and the local ghost rectangle."""
+        m = s._morph
+        if m is None: return
+        f = compute_morph(p, m["a"], m["b"], m["outward"], m["orb"])
+        now = time.perf_counter(); dt = min(0.05, now - m["t"]); m["t"] = now
+        if m["orb"]:                                        # the orb keeps turning while it is painted by us
+            s.big.clock += ORB_CLOCK_RATE * dt; s.big.bob = 1.2 * math.sin(s.big.clock * 0.55)
+        win = f.window(PANEL_MARGIN, m["orb_rect"] if m["orb"] else None)
+        if win != s.geometry(): s.setGeometry(win)
+        s._surface_g = (f.x, f.y, f.w, f.h)
+        s._ghost_rect = QRectF(f.x - win.x(), f.y - win.y(), f.w, f.h)
+        s._ghost_fx = (f.radius, f.alpha, f.orb_k, f.orb_scale)
         s.update()
 
-    def morph(s, to, done=None, ms=460, outward=True):
-        """Animate the whole window between the orb and the chat as one continuous surface.
+    def morph(s, outward, done=None, ms=OPEN_MS, orb=True, to=None, start=None):
+        """Animate the overlay between the orb and the chat as one continuous surface.
 
-        The ghost keeps painting the real panel surface through the transition, so there is no flicker and no
-        layout shift; the controls only appear once the window has reached its final size.
+        outward: grow out of the orb's core into the panel `to` (a window rect); otherwise fold the current
+        surface back into the orb. `orb` paints the orb over the surface for a seamless hand-over (collapse /
+        expand); closing the overlay passes False and fades the window out instead. The ghost keeps painting
+        the real panel surface through the transition, so there is no flicker and no layout shift; the controls
+        only appear (with a short fade) once the surface has reached its final size.
         """
         if not s.isVisible(): return
-        a = QRect(s.geometry()); b = QRect(to)
-        s._ghost = True; s._unfold_p = 0.0; s._unfold_dir = 1 if outward else -1
-        s._ghost_inset = 0 if outward else 16
+        s._stop_settle(); s._stop_fade()
+        core = s._orb_core()
+        if outward:
+            a = start or core; b = s._panel_of(to); orb = bool(orb) and start is None
+        else:
+            a = s._surface_g if (s._ghost and s._surface_g) else s._panel_of(s.geometry()); b = core
+        s._ghost = True; s._deferred_rect = None
         pending = None
         if s._grp is not None:
             pending = s._grp_done
@@ -273,21 +327,24 @@ class Overlay(QWidget):
         if done is None: done = pending                   # streaming mid-unfold keeps the reveal
         g = QParallelAnimationGroup(s)
         anim = QVariantAnimation(s); anim.setStartValue(0.0); anim.setEndValue(1.0); anim.setDuration(max(120, ms))
-        anim.setEasingCurve(QEasingCurve.Type.Linear)
-        anim.valueChanged.connect(lambda v: s._morph_frame(float(v), a, b, outward))
+        anim.setEasingCurve(QEasingCurve.Type.Linear)     # the easing lives in compute_morph, per property
+        anim.valueChanged.connect(lambda v: s._morph_frame(float(v)))
         g.addAnimation(anim)
-        op = QPropertyAnimation(s, b"windowOpacity")
-        if outward:
-            op.setStartValue(0.0); op.setEndValue(1.0); op.setDuration(max(140, int(ms * 0.50)))
+        if not outward and not orb:                       # closing away: hold, then fade the whole window out
+            op = QPropertyAnimation(s, b"windowOpacity")
+            op.setDuration(max(140, ms)); op.setKeyValueAt(0.0, 1.0); op.setKeyValueAt(0.55, 1.0); op.setKeyValueAt(1.0, 0.0)
+            op.setEasingCurve(QEasingCurve.Type.InOutSine)
+            g.addAnimation(op)
         else:
-            op.setDuration(max(140, ms)); op.setKeyValueAt(0.0, 1.0); op.setKeyValueAt(0.60, 1.0); op.setKeyValueAt(1.0, 0.0)
-        g.addAnimation(op)
+            s.setWindowOpacity(1.0)                       # the orb / surface hand over without any window fade
+        s._morph = {"a": a, "b": b, "outward": outward, "orb": orb, "orb_rect": s.orb_rect(), "t": time.perf_counter(), "g": g}
+        s._morph_frame(0.0)                               # first frame is in place before the first paint
         if done: g.finished.connect(done)
         g.finished.connect(lambda: s._group_done(g))
         s._grp = g; s._grp_done = done; g.start()
 
     def expand(s, activate=False):
-        """Orb -> full chat: the surface unfolds from the orb's corner and glides sideways into place."""
+        """Orb -> full chat: the surface unfolds from the orb's core and glides sideways into place."""
         if not s.isVisible() or s._closing: return
         if not activate and s.settings_open(): return          # hover must not fire through the settings dialog
         if not s._collapsed:
@@ -299,29 +356,32 @@ class Overlay(QWidget):
         to = s.target(s.want_h())                                        # measured before the margins shrink
         s.outer.setContentsMargins(0, 0, 0, 0)
         s.collapsed.hide(); s._panel.hide()
-        start = QRect(s.orb_rect())
-        s.setGeometry(start); s.setWindowOpacity(0.0)
-        s.morph(to, s._reveal_panel, 480, outward=True)
-        s.bloom(480)
+        live = s._surface_g if (s._ghost and s._surface_g) else None     # re-opened while still folding: continue from there
+        if live is None: s.setGeometry(s.orb_rect())
+        s.morph(True, s._reveal_panel, OPEN_MS, orb=True, to=to, start=live)
+        if live is None: s.bloom(BLOOM_MS)
         s.raise_()
         if activate: s.activateWindow(); force_foreground(s); s.edit.setFocus()
 
     def collapse(s, force=False):
-        """Full chat -> tiny orb again: the surface folds back into the exact orb and hands its glow over."""
+        """Full chat -> tiny orb again: the surface folds into the orb's core and hands over to the live orb."""
         if s._collapsed or s._closing or not s.isVisible(): return
         if not force and s._busy(): return
         s._collapsed = True; s._leave_at = 0.0; s._min_for(False)
         s._panel.hide(); s.collapsed.hide()
-        s.morph(s.orb_rect(), s._collapsed_done, 300, outward=False)
+        s.morph(False, s._collapsed_done, CLOSE_MS, orb=True)
 
     def _reveal_panel(s):
-        """The window has finished growing: swap the painted surface for the real controls."""
-        s._ghost = False
-        s._unfold_p = 1.0; s._unfold_rad = PANEL_RADIUS; s._ghost_inset = 16
-        if s._collapsed or s._closing: return
-        s.outer.setContentsMargins(16, 16, 16, 16)
+        """The surface has finished growing: show the real controls, fading in over it, then settle the height."""
+        s._morph = None
+        if s._collapsed or s._closing: s._end_ghost(); return
+        s.outer.setContentsMargins(PANEL_MARGIN, PANEL_MARGIN, PANEL_MARGIN, PANEL_MARGIN)
+        s._ghost_rect = None
         s._panel.show()
-        s.setGeometry(s.target(max(s.height(), s.want_h())))
+        s._fade_in_panel()                                         # the ghost keeps painting beneath until the fade ends
+        want = s._deferred_rect or s.target(max(s.height(), s.want_h()))
+        s._deferred_rect = None
+        if want != s.geometry(): s.settle_to(want)                   # a reply that grew meanwhile: glide, never snap
         s.update()
 
     def _panel_min(s):
@@ -333,12 +393,46 @@ class Overlay(QWidget):
         return QSize(0, 0)
 
     def _collapsed_done(s):
+        s._morph = None
         if not s._collapsed or s._closing: return
-        s._ghost = False; s._unfold_p = 1.0; s._ghost_inset = 16
+        s._end_ghost()
         QToolTip.hideText()
+        b = s.big                                                    # the live orb continues exactly where we painted it
+        b.skip_open = True; b.appear = 1.0; b.burst = 0.0; b._open_t = 1.0; b.hover = False
         s.outer.setContentsMargins(0, 0, 0, 0)                    # the orb paints its own glow; no layout inset
         s._panel.hide(); s.collapsed.show(); s.outer.activate(); s._min_for(True); s.setGeometry(s.orb_rect())
-        s.setWindowOpacity(0.0); s.run(s.orb_rect(), 1.0, None, 220, QEasingCurve.Type.OutCubic)
+        s.setWindowOpacity(1.0); s.update()
+
+    # --- smooth height following (streaming replies, drawer, attachments) ---
+    def settle_to(s, rect):
+        """Glide the window to `rect` with a critically damped spring. Retargeting keeps the velocity, so a reply
+        that keeps growing flows continuously instead of restarting an animation every few tokens."""
+        rect = QRect(rect)
+        if not s.isVisible(): s.setGeometry(rect); return
+        g = s.geometry(); now = time.perf_counter()
+        if s._settle_goal is None or s._settle_pos is None:
+            s._settle_pos = [float(g.x()), float(g.y()), float(g.width()), float(g.height())]
+            s._settle_vel = [0.0, 0.0, 0.0, 0.0]; s._settle_t = now
+        s._settle_goal = (float(rect.x()), float(rect.y()), float(rect.width()), float(rect.height()))
+        if not s._settle.isActive(): s._settle_t = now; s._settle.start(16)
+
+    def _stop_settle(s):
+        s._settle.stop(); s._settle_goal = None; s._settle_pos = None; s._settle_vel = None
+
+    def _settle_tick(s):
+        goal = s._settle_goal
+        if goal is None or not s.isVisible() or s._closing or s._collapsed or s._morph is not None:
+            s._stop_settle(); return
+        now = time.perf_counter(); dt = max(0.001, min(0.05, now - s._settle_t)); s._settle_t = now
+        pos, vel = s._settle_pos, s._settle_vel
+        for i in range(4): pos[i], vel[i] = smooth_damp(pos[i], goal[i], vel[i], SETTLE_TIME, dt)
+        done = all(abs(pos[i] - goal[i]) < 0.5 and abs(vel[i]) < 14.0 for i in range(4))
+        if done: pos = list(goal)
+        x0, y0 = int(round(pos[0])), int(round(pos[1]))
+        x1, y1 = int(round(pos[0] + pos[2])), int(round(pos[1] + pos[3]))
+        r = QRect(x0, y0, max(1, x1 - x0), max(1, y1 - y0))
+        if r != s.geometry(): s.setGeometry(r)
+        if done: s._stop_settle()
 
     def _busy(s):
         """Reasons to stay open while the pointer is away (typing, listening, thinking, a dialog or the board)."""
@@ -375,6 +469,7 @@ class Overlay(QWidget):
 
     def _cancel_run(s):
         """Stop the current geometry group without running its completion (used when applying static geometry)."""
+        s._stop_settle(); s._morph = None
         if s._grp is None: return
         try: s._grp.finished.disconnect()
         except Exception: pass
@@ -383,13 +478,22 @@ class Overlay(QWidget):
         s._grp = None; s._grp_done = None
 
     def run(s, rect, opacity=None, done=None, ms=280, curve=None, fade_ms=None):
-        """Animate geometry (+ optional opacity) as one group, so a stale group can never hide a fresh window.
+        """Move/resize the window. A plain resize (no fade, no completion) glides on the spring in settle_to();
+        anything else animates geometry (+ optional opacity) as one group, so a stale group can never hide a
+        fresh window.
 
-        A later animation that has no completion of its own (a reply streaming in while the chat is still
-        unfolding, which starts a new grow animation) inherits the interrupted one's completion, so the
-        window always reaches the state that animation was heading for."""
-        if s._ghost:                                    # an interrupted unfold keeps painting the finished surface
-            s._unfold_p = 1.0; s._unfold_rad = PANEL_RADIUS; s._ghost_inset = 16
+        A resize requested while the chat is still unfolding is not applied immediately - that would fight the
+        unfold - it is remembered and the reveal glides to it. A later animation that has no completion of its
+        own inherits the interrupted one's completion, so the window always reaches the state it was heading for."""
+        plain = opacity is None and done is None and curve is None
+        if plain and s._morph is not None and s._morph["outward"]:
+            s._deferred_rect = QRect(rect); return
+        if plain and s._grp is None and s.isVisible() and not s._closing:
+            s.settle_to(rect); return
+        s._stop_settle()
+        if s._morph is not None:                        # a morph group is being replaced: its ghost must not linger
+            s._morph = None
+            if s._collapsed or s._closing: s._end_ghost()
         if s._grp is not None:                          # a stale group used to fire hide() after a quick re-open -> window vanished / clicks lost
             pending = s._grp_done
             try: s._grp.finished.disconnect()
@@ -423,6 +527,7 @@ class Overlay(QWidget):
 
     def open_overlay(s, listen=None, full=False):
         """Show the overlay. It always comes back as the Orb unless a caller explicitly asks for the chat (`full`)."""
+        s._cancel_run(); s._end_ghost()                           # a fold/unfold that was still running must not fight the new open
         s._notice_only = False; s.repairs = 0; s.fail_streak = False; s.execl.hide(); s.exec_lines = []; s.ai_cursor_hide()
         s.region = None; s.messages = []; s.pending = None; s.req += 1; s.step = 0; s._stealth = False; s._closing = False
         s.scr = resolve_screen(s.cfg)                  # locked for this session so automation moving the mouse can't switch monitors
@@ -438,7 +543,6 @@ class Overlay(QWidget):
         s._collapsed = not start_full; s._leave_at = 0.0; s._dragging = False; s._expand_t = time.time(); s._seen_inside = False
         s._think_from_open = False; s._think_collapsed = False
         s._min_for(not start_full)
-        s._ghost = False
         if start_full:
             s.outer.setContentsMargins(16, 16, 16, 16)
             s.collapsed.hide(); s._panel.show()
@@ -459,20 +563,24 @@ class Overlay(QWidget):
     def close_overlay(s):
         s._render_timer.stop(); s._stream_dirty = False; s._watchdog.stop()
         QToolTip.hideText(); s.req += 1; s.speaker.stop(); s.stop_ev.set(); s.ai_cursor_hide(); s.close_board(); s.hide_pill()
-        s._think_collapsed = False; s._think_from_open = False; s._ghost = False
+        s._think_collapsed = False; s._think_from_open = False
         if s.rec.stream: s.rec.stop()
+        was_orb = s._collapsed and not s._ghost                      # closing while it only sits there as the orb
         s._stealth = False; s.state = "idle"; s.orb.mode = "idle"; s._closing = True
         s._collapsed = False; s._leave_at = 0.0
         s._min_for(False)
+        if was_orb:                                                  # nothing to fold: the orb simply fades away
+            s._stop_settle(); s._panel.hide()
+            s.run(s.orb_rect(), 0.0, s._finish_close, 220, QEasingCurve.Type.OutCubic)
+            return
         s._panel.hide(); s.collapsed.hide()
-        end = QRect(s.orb_rect()); end.adjust(4, 4, -4, -4)       # the chat folds back into the orb
-        s.morph(end, s._finish_close, 300, outward=False)
+        s.morph(False, s._finish_close, CLOSE_MS, orb=False)         # the chat folds back into the orb's core and fades
 
     def _finish_close(s):
+        s._morph = None
         if s._closing:
-            s.watch.stop(); s._watchdog.stop()
-            s.hide_pill(); s.hide(); s.timer.stop(); QToolTip.hideText(); s._ghost = False
-            s._unfold_p = 1.0; s._ghost_inset = 16
+            s.watch.stop(); s._watchdog.stop(); s._stop_settle()
+            s.hide_pill(); s.hide(); s.timer.stop(); QToolTip.hideText(); s._end_ghost()
             s.collapsed.hide(); s._panel.show(); s.outer.setContentsMargins(16, 16, 16, 16)
 
     def keyPressEvent(s, e):
@@ -780,18 +888,24 @@ class Overlay(QWidget):
         ghost = s._ghost
         if s._panel.isHidden() and not ghost: return   # collapsed: only the orb is on screen
         p = QPainter(s); p.setRenderHint(QPainter.RenderHint.Antialiasing); p.setPen(Qt.PenStyle.NoPen)
-        if ghost:
-            i = s._ghost_inset; r = QRectF(s.rect()).adjusted(i, i, -i, -i)
-        else:
-            r = QRectF(s._panel.geometry())
         accent = chat_color(s.cfg); surf = panel_surface(accent)
-        rad = max(2.0, float(s._unfold_rad)) if ghost else surf["radius"]
+        live = ghost and s._morph is not None and s._ghost_rect is not None and s._ghost_fx is not None
+        if live:
+            r = s._ghost_rect; rad = max(2.0, float(s._ghost_fx[0])); alpha = s._ghost_fx[1]
+        else:                                                      # at rest (or while the controls fade in over the surface)
+            r = QRectF(s._panel.geometry()); rad = surf["radius"]; alpha = 1.0
+        g = s.geometry(); o = s.orb_rect()
+        origin = QPointF(o.x() + o.width() / 2.0 - g.x(), o.y() + o.height() / 2.0 - g.y())
+        paint_bloom(p, origin, s.size(), accent, s._bloom)
+        p.setOpacity(alpha)
         paint_panel_frame(p, r, rad, accent)
-        paint_bloom(p, s.mapFromGlobal(s.orb_rect().center()), s.size(), accent, s._bloom)
-        if ghost and s._unfold_dir > 0 and s._unfold_p < REMNANT_END:
-            paint_orb_remnant(p, s.mapFromGlobal(s.orb_rect().center()), s.width(), aura_color(s.cfg),
-                              max(0.0, 1.0 - s._unfold_p / REMNANT_END))
         if ghost: paint_ghost_surface(p, r, rad, surf)
+        p.setOpacity(1.0)
+        if live and s._ghost_fx[2] > 0.003:                        # the orb itself, dissolving into / condensing out of the surface
+            b = s.big; R = b.width() * 0.23 * (1.0 + 0.035 * b.hv)
+            glow = 1.0 + 0.30 * b.hv + (0.25 if b.mode == "listening" else 0.0)
+            paint_orb_handoff(p, QPointF(origin.x(), origin.y() + b.bob), R, b.color, b.aura, b.clock,
+                              s._ghost_fx[2], s._ghost_fx[3], think=b.think, glow=glow)
 
     # --- asking ---
     def submit_text(s):
@@ -1038,8 +1152,10 @@ class Overlay(QWidget):
         s.out.setMarkdown(view or "…")
         if s.out.isHidden(): s.out.show()
         h = s.reply_h(view)                                                # compact bar until the reply needs more room
-        if abs(s.height() - h) > 22 and time.time() - s._last_grow > 0.30:
-            s._last_grow = time.time(); s.run(s.target(h), None, None, 220)
+        cur = s._settle_goal[3] if s._settle_goal else s.height()            # where the window is heading, not where it is now
+        if s._morph is not None: cur = s.target(s.want_h()).height()
+        if h - cur > 10 and time.time() - s._last_grow > 0.10:               # only ever grows while streaming: never jitters
+            s._last_grow = time.time(); s.run(s.target(h), None, None, SETTLE_MS)
         sb = s.out.verticalScrollBar(); sb.setValue(sb.maximum())
 
     def on_finished(s, rid, ok):
