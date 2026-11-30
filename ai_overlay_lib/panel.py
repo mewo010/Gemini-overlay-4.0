@@ -38,6 +38,7 @@ def overlay_qss(accent):
     QLineEdit{background:@field@;color:#eef1fa;border:1px solid #272b38;border-radius:17px;padding:9px 16px;font:14px 'Segoe UI';selection-background-color:@accent@}
     QLineEdit:focus{border:1px solid @accent@}
     QTextBrowser{background:transparent;color:#e8ebf4;border:none;font:14px 'Segoe UI'}
+    QLabel#mode{color:@pale@;font:11px 'Segoe UI';padding:0 4px}
     QLabel#src{color:@light@;font:11px 'Segoe UI'} QLabel#execl{background:@chip@;border:1px solid @edge@;border-radius:10px;padding:7px 10px;color:#c3c9d9;font:12px 'Segoe UI'}
     QPushButton#mic_live{background:#c62839;color:#fff}
     QFrame#chip{background:@chip@;border:1px solid @edge@;border-radius:14px}

@@ -5,6 +5,8 @@ from .system import *
 from .voice import *
 from .connectors import *
 from .orb_animation import AIOrb
+from .local_models import LocalModelManager, CATALOG, CATALOG_BY_ID, RUNTIME_LABELS, ModelError, human_size as lm_size
+from .tools import whatsapp_tool, BACKEND_LABELS
 from PyQt6.QtWidgets import QSlider
 
 # ---------- settings / data dialogs ----------
@@ -309,7 +311,8 @@ SETTINGS_QSS = """
     QToolTip{background:#1b1e27;color:#e7eaf3;border:1px solid #2b303e;padding:6px}"""
 
 
-PAGE_SUB = {"General": "Behavior, music and hotkeys", "Providers": "The AI models the assistant can use", "API keys": "Keys for voice and online services",
+PAGE_SUB = {"General": "Behavior, music and hotkeys", "Providers": "The AI models the assistant can use", "Models": "Local offline models: download, storage and runtime",
+            "Messaging": "The WhatsApp action: transport, contacts and a real test send", "API keys": "Keys for voice and online services",
             "Voice": "How the assistant speaks and when it listens", "Display": "Where the overlay appears", "Memory": "What the assistant remembers about you",
             "Data": "Your files, vault and updates", "Connections": "Link apps, see their messages here and reply from the overlay"}
 
@@ -447,12 +450,529 @@ class HotkeyEdit(QLineEdit):
         combo = "+".join(parts); s._end(combo, combo)
 
 
+class ModelDownloadDialog(QDialog):
+    """Pick one catalog model and download it with real progress, speed, cancellation and error handling."""
+    progress = pyqtSignal(int, int, float)          # done bytes, total bytes, bytes/second
+    dl_result = pyqtSignal(object, str)              # path or None, error text (not named `result`: QDialog has that method)
+
+    def __init__(s, mgr, parent=None):
+        super().__init__(parent); s.mgr = mgr; s.path = None; s._cancel = threading.Event(); s._busy = False
+        s.setWindowTitle("Download a local model"); s.setMinimumWidth(620); s.setStyleSheet(SETTINGS_QSS)
+        v = QVBoxLayout(s); v.setContentsMargins(22, 20, 22, 18); v.setSpacing(12)
+        t = QLabel("Local models"); t.setObjectName("h1"); v.addWidget(t)
+        v.addWidget(hint_label("Quantized GGUF models from Hugging Face, saved in the app's models folder. They run fully offline with llama.cpp. "
+                               "Sizes are the real download sizes; a model needs roughly its size in RAM while it runs."))
+        s.lst = QListWidget(); s.lst.setMinimumHeight(190)
+        for m in CATALOG:
+            installed = mgr.downloaded(m["id"])
+            li = QListWidgetItem(f"{m['name']}  ·  {lm_size(m['bytes'])}" + ("  ·  installed" if installed else "") + f"\n{m['note']}")
+            li.setData(Qt.ItemDataRole.UserRole, m["id"]); s.lst.addItem(li)
+        s.lst.setCurrentRow(0); v.addWidget(s.lst, 1)
+        s.bar = QProgressBar(); s.bar.setRange(0, 100); s.bar.setValue(0); s.bar.setTextVisible(False); s.bar.hide()
+        s.plabel = hint_label(""); s.plabel.hide(); v.addWidget(s.bar); v.addWidget(s.plabel)
+        row = QHBoxLayout(); s.go = QPushButton("Download"); s.go.setObjectName("save"); s.cancel = QPushButton("Cancel")
+        s.close_btn = QPushButton("Close"); s.close_btn.setObjectName("ghost")
+        row.addStretch(); row.addWidget(s.close_btn); row.addWidget(s.cancel); row.addWidget(s.go); v.addLayout(row)
+        s.go.clicked.connect(s.start); s.cancel.clicked.connect(s.reject); s.close_btn.clicked.connect(s.reject)
+        s.progress.connect(s._on_progress); s.dl_result.connect(s._on_result)
+        s.cancel.hide()
+
+    def start(s):
+        if s._busy: return
+        it = s.lst.currentItem()
+        if it is None: return
+        mid = it.data(Qt.ItemDataRole.UserRole)
+        s._cancel.clear(); s._busy = True; s.path = None
+        s.go.setEnabled(False); s.lst.setEnabled(False); s.cancel.show(); s.bar.setValue(0); s.bar.show(); s.plabel.show()
+        s.plabel.setText("Starting the download…")
+
+        def work():
+            try:
+                p = s.mgr.download(mid, on_progress=lambda d, t, sp: s.progress.emit(d, t, sp), cancelled=s._cancel.is_set)
+                s.dl_result.emit(p, "")
+            except ModelError as ex:
+                s.dl_result.emit(None, str(ex))
+            except Exception as ex:
+                s.dl_result.emit(None, f"Unexpected error: {str(ex)[:160]}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_progress(s, done, total, speed):
+        if total > 0: s.bar.setValue(min(100, int(done * 100 / total)))
+        s.plabel.setText(f"{lm_size(done)} of {lm_size(total)}  ·  {lm_size(speed)}/s")
+
+    def _on_result(s, path, err):
+        s._busy = False; s.go.setEnabled(True); s.lst.setEnabled(True); s.cancel.hide()
+        if path:
+            s.path = path; s.bar.setValue(100); s.plabel.setText("Downloaded: " + os.path.basename(path))
+            s.accept(); return
+        s.bar.hide(); s.plabel.setText("⚠ " + err); s.plabel.show()
+
+    def reject(s):
+        if s._busy:
+            s._cancel.set(); s.plabel.setText("Cancelling…"); return
+        super().reject()
+
+
+class SetupWizard(QDialog):
+    """Startup / “Switch mode” screen: choose Local (offline) or External API, and set it up right here."""
+    progress = pyqtSignal(int, int, float)
+    dl_done = pyqtSignal(object, str)
+    MODES = ["OpenRouter", "Gemini", "OpenAI", "Groq", "Custom"]
+
+    def __init__(s, app, parent=None):
+        super().__init__(parent); s.app = app; s.mgr = app.ov.local
+        s.mode = "local"; s._cancel = threading.Event(); s._busy = False
+        s.setWindowTitle("AI Overlay - choose your AI"); s.setMinimumSize(780, 600); s.setStyleSheet(SETTINGS_QSS)
+        v = QVBoxLayout(s); v.setContentsMargins(26, 24, 26, 18); v.setSpacing(12)
+        t = QLabel("Welcome to AI Overlay"); t.setObjectName("h1"); v.addWidget(t)
+        v.addWidget(hint_label("Choose where answers come from. You can switch any time from the tray menu, the header chip or Settings > Models."))
+
+        row = QHBoxLayout(); row.setSpacing(12); s.btns = {}
+        for key, text in (("local", "💻  Local model\nPrivate & offline, runs on this PC"),
+                          ("api", "☁  External API\nLatest cloud models, needs an API key")):
+            b = QPushButton(text); b.setCheckable(True); b.setMinimumHeight(74); b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _, k=key: s.set_mode(k)); s.btns[key] = b; row.addWidget(b, 1)
+        v.addLayout(row)
+
+        s.stack = QStackedWidget(); v.addWidget(s.stack, 1)
+        s.stack.addWidget(s._local_page()); s.stack.addWidget(s._api_page())
+        s.msg = hint_label(""); v.addWidget(s.msg)
+        bar = QHBoxLayout(); s.later = QPushButton("Later"); s.go = QPushButton("Continue"); s.go.setObjectName("save")
+        bar.addStretch(); bar.addWidget(s.later); bar.addWidget(s.go); v.addLayout(bar)
+        s.later.clicked.connect(s.reject); s.go.clicked.connect(s.accept)
+        s.progress.connect(s._on_progress); s.dl_done.connect(s._on_dl_done)
+        s.set_mode("local" if str(app.cfg.get("backend") or "") in ("local", "auto") else "api")
+        s._fill_models(); s._preset_changed()
+
+    # ---------- mode ----------
+    def set_mode(s, mode):
+        s.mode = "api" if mode == "api" else "local"
+        for key, b in s.btns.items():
+            b.setChecked(key == s.mode); b.setObjectName("save" if key == s.mode else "")
+            b.style().unpolish(b); b.style().polish(b)
+        s.stack.setCurrentIndex(0 if s.mode == "local" else 1)
+        s.msg.setText("")
+
+    # ---------- local page ----------
+    def _local_page(s):
+        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 8, 0, 0); v.setSpacing(10)
+        v.addWidget(QLabel("A small model that runs fully offline: download it once and no internet or key is needed."))
+        s.models = QListWidget(); s.models.setMinimumHeight(160)
+        for m in CATALOG:
+            it = QListWidgetItem(""); it.setData(Qt.ItemDataRole.UserRole, m["id"]); s.models.addItem(it)
+        s.models.setCurrentRow(0); v.addWidget(s.models, 1)
+        s.bar = QProgressBar(); s.bar.setRange(0, 100); s.bar.setTextVisible(False); s.bar.hide(); v.addWidget(s.bar)
+        s.dltxt = hint_label(""); s.dltxt.hide(); v.addWidget(s.dltxt)
+        r = QHBoxLayout(); s.dl = QPushButton("Download selected model"); s.dl.setObjectName("save")
+        s.folder = QPushButton("Open models folder")
+        r.addWidget(s.dl); r.addWidget(s.folder); r.addStretch(); v.addLayout(r)
+        s.dl.clicked.connect(s.download); s.folder.clicked.connect(s.open_folder)
+        v.addWidget(hint_label(f"A model needs roughly its download size in RAM while it runs. Saved in {s.mgr.dir}"))
+        return w
+
+    def _fill_models(s):
+        for i in range(s.models.count()):
+            it = s.models.item(i); m = CATALOG_BY_ID.get(it.data(Qt.ItemDataRole.UserRole))
+            if not m: continue
+            installed = s.mgr.downloaded(m["id"])
+            it.setText(f"{m['name']}  ·  {lm_size(m['bytes'])} download" + ("   ✔ installed" if installed else "") + f"\n{m['note']}")
+
+    def _selected_id(s):
+        it = s.models.currentItem()
+        return it.data(Qt.ItemDataRole.UserRole) if it is not None else ""
+
+    def download(s):
+        if s._busy: return
+        mid = s._selected_id()
+        if not mid: return
+        if s.mgr.downloaded(mid): s.msg.setText("That model is already installed - press Continue."); return
+        s._cancel.clear(); s._busy = True; s.dl.setEnabled(False); s.bar.setValue(0); s.bar.show(); s.dltxt.show()
+        s.dltxt.setText("Starting the download…"); s.msg.setText("")
+
+        def work():
+            try:
+                p = s.mgr.download(mid, on_progress=lambda d, t, sp: s.progress.emit(d, t, sp), cancelled=s._cancel.is_set)
+                s.dl_done.emit(p, "")
+            except ModelError as ex:
+                s.dl_done.emit(None, str(ex))
+            except Exception as ex:
+                s.dl_done.emit(None, f"Unexpected error: {str(ex)[:160]}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_progress(s, done, total, speed):
+        if total > 0: s.bar.setValue(min(100, int(done * 100 / total)))
+        s.dltxt.setText(f"{lm_size(done)}" + (f" of {lm_size(total)}" if total else "") + f"  ·  {lm_size(speed)}/s")
+
+    def _on_dl_done(s, path, err):
+        s._busy = False; s.dl.setEnabled(True)
+        if path:
+            s.bar.setValue(100); s.dltxt.setText("Downloaded " + os.path.basename(path)); s._fill_models()
+            try: save_cfg(s.app.cfg)
+            except Exception: pass
+            s.msg.setText("Model ready. Press Continue to use it offline.")
+        else:
+            s.bar.hide(); s.dltxt.setText("⚠ " + err)
+
+    def open_folder(s):
+        try: s.mgr.ensure_dir(); os.startfile(s.mgr.dir)
+        except Exception:
+            try: subprocess.Popen(["explorer", s.mgr.dir], creationflags=NO_WINDOW)
+            except Exception: pass
+
+    # ---------- API page ----------
+    def _api_page(s):
+        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 8, 0, 0); v.setSpacing(10)
+        v.addWidget(QLabel("Any OpenAI-compatible endpoint works. The key is stored only in config.json next to the app."))
+        form = QFormLayout(); form.setHorizontalSpacing(18); form.setVerticalSpacing(12)
+        s.preset = QComboBox(); s.preset.addItems(s.MODES)
+        s.key = SecretEdit("Paste your API key")
+        s.url = QLineEdit(); s.model = QLineEdit()
+        form.addRow("Provider", s.preset); form.addRow("API key", s.key)
+        form.addRow("Endpoint URL", s.url); form.addRow("Model", s.model); v.addLayout(form)
+        v.addWidget(hint_label("OpenRouter, Gemini, OpenAI and Groq have their endpoint and model filled in already. Choose Custom for LM Studio, "
+                               "Ollama or any other server; leave the key empty for a local server."))
+        s.preset.currentIndexChanged.connect(s._preset_changed)
+        v.addStretch()
+        return w
+
+    def _preset_changed(s, *_):
+        name = s.preset.currentText(); d = PRESETS.get(name) or {}
+        s.url.setText(d.get("url", "")); s.model.setText(d.get("model", ""))
+        prov = next((p for p in (s.app.cfg.get("providers") or []) if p.get("name") == name and not p.get("local")), None)
+        s.key.setText(prov.get("key", "") if prov else "")
+
+    # ---------- finish ----------
+    def accept(s):
+        c = s.app.cfg
+        if s.mode == "local":
+            mid = s._selected_id(); path = s.mgr.downloaded(mid) if mid else None
+            if not path:
+                models = s.mgr.list_models()
+                path = models[0]["path"] if models else None
+            if not path:
+                s.msg.setText("Download a model first (or choose External API)."); return
+            c["backend"] = "local"; c["local_model"] = os.path.basename(path)
+        else:
+            name = s.preset.currentText(); url = s.url.text().strip(); model = s.model.text().strip(); key = s.key.text()
+            if not url: s.msg.setText("Enter the API endpoint URL for this provider."); return
+            if not model: s.msg.setText("Enter the model name to request."); return
+            if not key and "localhost" not in url and "127.0.0.1" not in url:
+                s.msg.setText("Enter your API key for " + name + "."); return
+            provs = list(c.get("providers") or [])
+            existing = next((p for p in provs if p.get("name") == name and not p.get("local")), None)
+            if existing is None:
+                provs.append(make_provider(name if name in PRESETS else "Custom", name=name, url=url, model=model,
+                                           key=key, vision=bool((PRESETS.get(name) or {}).get("vision"))))
+            else:
+                existing.update(url=url, model=model)
+                if key: existing["key"] = key
+            c["providers"] = provs; c["backend"] = "api"
+        c["setup_done"] = True
+        try: save_cfg(c)
+        except Exception as ex: s.msg.setText(f"Couldn't write config.json: {ex}"); return
+        super().accept()
+
+    def reject(s):
+        if s._busy: s._cancel.set(); s.dltxt.setText("Cancelling…"); return
+        super().reject()
+
+
+class ModelPanel(QObject):
+    """Settings > Models: the inference toggle, the GGUF downloader / storage manager and the local runtime."""
+    status = pyqtSignal(str)
+
+    def __init__(s, app):
+        super().__init__(); s.app = app; s.mgr = app.ov.local; s.cards = []; s._busy = False
+        c1, f1, v1 = mk_card("Inference backend", "Choose where answers come from. File scanning and tool actions (WhatsApp) run locally in both modes, so the rest of the app behaves the same.")
+        s.backend = QComboBox(); s.backend.addItem("External API (the providers list)", "api")
+        s.backend.addItem("Local model (offline on this PC)", "local")
+        s.backend.addItem("Auto (local when running, API otherwise)", "auto")
+        s.runtime = QComboBox()
+        for key, label in RUNTIME_LABELS: s.runtime.addItem(label, key)
+        s.backend_hint = hint_label(""); s.backend_hint.setWordWrap(True)
+        f1.addRow("Answers come from", s.backend); f1.addRow("Local runtime", s.runtime); v1.addWidget(s.backend_hint)
+        row0 = QHBoxLayout(); s.setup = QPushButton("Switch AI mode…"); s.setup.clicked.connect(s.switch_mode)
+        row0.addWidget(s.setup); row0.addStretch(); v1.addLayout(row0)
+        s.backend.currentIndexChanged.connect(s.apply); s.runtime.currentIndexChanged.connect(s.apply)
+        s.cards.append(c1)
+
+        c2, f2, v2 = mk_card("Local models", "Download a small GGUF model here and it is ready to use offline. Downloads can be cancelled and resumed; "
+                                              "they go straight into the models folder next to the app.")
+        s.lst = QListWidget(); s.lst.setMinimumHeight(160)
+        s.lst.itemSelectionChanged.connect(s.use_selected)
+        v2.addWidget(s.lst, 1)
+        s.used = hint_label(""); v2.addWidget(s.used)
+        row = QHBoxLayout()
+        for label, fn in (("Download model…", s.open_download), ("Download from URL…", s.download_url), ("Use selected", s.use_selected),
+                          ("Delete", s.delete), ("Refresh", s.refresh), ("Open folder", s.open_folder)):
+            b = QPushButton(label); b.clicked.connect(fn); row.addWidget(b)
+        row.addStretch(); v2.addLayout(row)
+        s.cards.append(c2)
+
+        c3, f3, v3 = mk_card("Local runtime", "llama.cpp runs the downloaded GGUF on 127.0.0.1; Ollama is used automatically when it is already running. "
+                                              "Put llama-server.exe in a “llama” folder next to the app if it is not installed on your PATH.")
+        s.run_state = hint_label(""); f3.addRow("Status", s.run_state)
+        row = QHBoxLayout(); s.start = QPushButton("Start local server"); s.stop = QPushButton("Stop")
+        s.start.clicked.connect(s.start_server); s.stop.clicked.connect(s.stop_server); row.addWidget(s.start); row.addWidget(s.stop); row.addStretch()
+        v3.addLayout(row)
+        v3.addWidget(hint_label(f"Models folder: {s.mgr.dir}"))
+        s.cards.append(c3)
+        s.status.connect(lambda t: s.run_state.setText(t))
+        s.timer = QTimer(s); s.timer.timeout.connect(s.poll_status); s.timer.start(2500)
+        s.refresh()
+
+    # ---------- persistence ----------
+    def load(s):
+        c = s.app.cfg
+        s.backend.blockSignals(True); s.runtime.blockSignals(True)
+        s.backend.setCurrentIndex(max(0, s.backend.findData(c.get("backend", "api"))))
+        s.runtime.setCurrentIndex(max(0, s.runtime.findData(c.get("local_runtime", "auto"))))
+        s.backend.blockSignals(False); s.runtime.blockSignals(False)
+        s.refresh(); s.poll_status()
+
+    def apply(s, *_):
+        c = s.app.cfg
+        c["backend"] = s.backend.currentData() or "api"
+        c["local_runtime"] = s.runtime.currentData() or "auto"
+        try: save_cfg(c)
+        except Exception: pass
+        s._hint()
+        try: s.app.ov.update_mode()
+        except Exception: pass
+
+    def switch_mode(s):
+        if not s.app.show_setup(): return
+        s.load(); s.refresh(); s.status.emit("Mode switched.")
+
+    def _hint(s):
+        mode = str(s.app.cfg.get("backend"))
+        s.runtime.setEnabled(mode in ("local", "auto"))
+        if mode == "api":
+            s.backend_hint.setText("Using the configured API providers, tried top to bottom in Settings > Providers.")
+        elif mode == "auto" and s.mgr.selected_path():
+            s.backend_hint.setText("Auto mode: the local model answers when it is running; otherwise the API providers take over. "
+                                   "Nothing is started in the background unless a request arrives.")
+        elif mode == "auto":
+            s.backend_hint.setText("Auto mode: no local model is installed yet, so requests use the API providers. Download one below to enable local answers.")
+        elif s.mgr.selected_path():
+            s.backend_hint.setText("Local mode: requests go to the local model first; the API list stays as a fallback when it is not running.")
+        else:
+            s.backend_hint.setText("Local mode needs a model: download one below, then start the local server.")
+
+    # ---------- models ----------
+    def refresh(s):
+        models = s.mgr.list_models(); cur = str(s.app.cfg.get("local_model") or "")
+        s.lst.blockSignals(True); s.lst.clear()
+        for m in models:
+            li = QListWidgetItem(f"{m['label']}  ·  {lm_size(m['size'])}" + ("   ✔ in use" if m["file"] == cur else "") + f"\n{m['file']}")
+            li.setData(Qt.ItemDataRole.UserRole, m["file"]); s.lst.addItem(li)
+            if m["file"] == cur: li.setSelected(True)
+        if not models:
+            li = QListWidgetItem("No local models yet - press “Download model…” to get one.")
+            li.setFlags(Qt.ItemFlag.NoItemFlags); s.lst.addItem(li)
+        s.lst.blockSignals(False)
+        s.used.setText(f"{len(models)} model(s) · {lm_size(s.mgr.used_bytes())} used · {lm_size(s.mgr.free_bytes())} free on this drive")
+        s._hint(); s.poll_status()
+
+    def _pick(s):
+        it = s.lst.currentItem()
+        return it.data(Qt.ItemDataRole.UserRole) if it is not None and (it.flags() & Qt.ItemFlag.ItemIsEnabled) else ""
+
+    def use_selected(s):
+        f = s._pick()
+        if not f or f == s.app.cfg.get("local_model"): return
+        s.app.cfg["local_model"] = f
+        try: save_cfg(s.app.cfg)
+        except Exception: pass
+        if s.mgr.server_running(): s.mgr.stop_server()
+        s.refresh()
+
+    def open_download(s):
+        d = ModelDownloadDialog(s.mgr, s.app.settings)
+        if d.exec() and d.path:
+            s.app.cfg["local_model"] = os.path.basename(d.path)
+            try: save_cfg(s.app.cfg)
+            except Exception: pass
+            s.refresh()
+            s.run_state.setText("Downloaded. Press “Start local server” to use it offline.")
+
+    def download_url(s):
+        """A GGUF from any http(s) URL - a Hugging Face repo file, a mirror or a private build."""
+        url, ok = QInputDialog.getText(s.app.settings, "Custom local model", "GGUF download URL (https://…):")
+        if not ok or not str(url).strip(): return
+        s._busy = True; s.status.emit("Starting the download…")
+
+        def work():
+            try:
+                p = s.mgr.download_custom(str(url).strip(), on_progress=lambda d, t, sp: s.status.emit(
+                    f"Downloading… {lm_size(d)}" + (f" of {lm_size(t)}" if t else "") + f"  ·  {lm_size(sp)}/s"))
+                s.status.emit("Downloaded " + os.path.basename(p) + " - press “Start local server” to use it offline.")
+                s.app.ov.gui_sig.emit(s._after_custom)
+            except ModelError as ex:
+                s.status.emit("⚠ " + str(ex))
+            except Exception as ex:
+                s.status.emit("⚠ " + str(ex)[:160])
+            finally:
+                s._busy = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def _after_custom(s):
+        try: save_cfg(s.app.cfg)
+        except Exception: pass
+        s.refresh()
+        try: s.app.ov.update_mode()
+        except Exception: pass
+
+    def delete(s):
+        f = s._pick()
+        if not f: return
+        if QMessageBox.question(s.app.settings, "Delete model", f"Delete {f} from this computer? It can be downloaded again.") != QMessageBox.StandardButton.Yes: return
+        try: s.mgr.delete(f)
+        except ModelError as ex: QMessageBox.warning(s.app.settings, "Delete model", str(ex))
+        try: save_cfg(s.app.cfg)
+        except Exception: pass
+        s.refresh()
+
+    def open_folder(s):
+        try:
+            s.mgr.ensure_dir(); os.startfile(s.mgr.dir)
+        except Exception:
+            try: subprocess.Popen(["explorer", s.mgr.dir], creationflags=NO_WINDOW)
+            except Exception: pass
+
+    def poll_status(s):
+        win = getattr(s.app, "settings", None)          # Settings is still being constructed on the first call
+        if win is not None and not win.isVisible(): return
+        state, detail = s.mgr.status()
+        s.run_state.setText({"running": "● " + detail, "ollama": "● " + detail}.get(state, detail))
+        s.start.setEnabled(state in ("stopped", "no-model") and not s._busy)
+        s.stop.setEnabled(s.mgr.server_running())
+
+    def start_server(s):
+        s._busy = True; s.run_state.setText("Starting the local server…"); s.start.setEnabled(False)
+
+        def work():
+            try: s.status.emit("● llama.cpp is ready on " + s.mgr.start_server())
+            except ModelError as ex: s.status.emit("⚠ " + str(ex))
+            except Exception as ex: s.status.emit("⚠ " + str(ex)[:160])
+            s._busy = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def stop_server(s):
+        s.mgr.stop_server(); s.status.emit("Local server stopped."); s.poll_status()
+
+
+class MessagingPanel(QObject):
+    """Settings > Messaging: the WhatsApp action tool, its transport and the local contact book."""
+    tested = pyqtSignal(str)
+
+    def __init__(s, app):
+        super().__init__(); s.app = app; s.tool = whatsapp_tool(BASE); s.cards = []
+        c1, f1, v1 = mk_card("WhatsApp action", "Lets the assistant send a message on command (“send a WhatsApp message saying Hi to Dana”). "
+                                                  "Contacts are matched by name, alias or number; several matches or a missing number stop the send and ask you.")
+        s.enabled = Switch("Allow the assistant to send WhatsApp messages")
+        s.transport = QComboBox()
+        for key, label in BACKEND_LABELS: s.transport.addItem(label, key)
+        s.webhook = QLineEdit(); s.webhook.setPlaceholderText("http://127.0.0.1:3000/send")
+        s.save_secret = SecretEdit("Optional shared secret (sent as X-Webhook-Secret)")
+        s.token = SecretEdit("Meta Cloud API access token")
+        s.pid = QLineEdit(); s.pid.setPlaceholderText("Phone number ID from the Meta app")
+        s.cc = QLineEdit(); s.cc.setPlaceholderText("e.g. 972")
+        f1.addRow("", s.enabled); f1.addRow("Transport", s.transport)
+        f1.addRow("Webhook URL", s.webhook); f1.addRow("Webhook secret", s.save_secret)
+        f1.addRow("Cloud API token", s.token); f1.addRow("Phone number ID", s.pid)
+        f1.addRow("Default country code", s.cc)
+        v1.addWidget(hint_label("Dry run (the default) sends nothing and writes each message to whatsapp_outbox.jsonl, so you can test the flow safely. "
+                                "A webhook bridge is the usual way to use your own WhatsApp Web session."))
+        s.cards.append(c1)
+
+        c2, f2, v2 = mk_card("Contacts", "Saved locally in whatsapp_contacts.json. The assistant never needs your phone book: only these names and numbers.")
+        s.contacts = QListWidget(); s.contacts.setMinimumHeight(150); v2.addWidget(s.contacts, 1)
+        row = QHBoxLayout(); s.cname = QLineEdit(); s.cname.setPlaceholderText("Name")
+        s.cphone = QLineEdit(); s.cphone.setPlaceholderText("Phone (+972…)")
+        s.addb = QPushButton("Add"); s.addb.setObjectName("save"); s.delb = QPushButton("Remove")
+        s.imp = QPushButton("Import CSV…")
+        row.addWidget(s.cname, 1); row.addWidget(s.cphone, 1); row.addWidget(s.addb); row.addWidget(s.delb); row.addWidget(s.imp); v2.addLayout(row)
+        v2.addWidget(hint_label("CSV format: name, phone[, alias…] — one contact per line. Double-click a contact to send it a test message."))
+        s.addb.clicked.connect(s.add_contact); s.cphone.returnPressed.connect(s.add_contact)
+        s.delb.clicked.connect(s.remove_contact); s.imp.clicked.connect(s.import_csv)
+        s.contacts.itemDoubleClicked.connect(lambda it: (s.test_to.setText(it.text().split("  ·  ")[0]), s.test_to.setFocus()))
+        s.cards.append(c2)
+
+        c3, f3, v3 = mk_card("Send a test", "Runs the real tool with the transport above and reports exactly what happened (including a dry run).")
+        s.test_to = QLineEdit(); s.test_to.setPlaceholderText("Contact name or phone")
+        s.test_msg = QLineEdit(); s.test_msg.setPlaceholderText("Test message"); s.test_msg.setText("Test from AI Overlay")
+        s.testb = QPushButton("Send test"); s.tr = hint_label(""); s.tr.setWordWrap(True)
+        f3.addRow("To", s.test_to); f3.addRow("Message", s.test_msg); f3.addRow("", s.testb); v3.addWidget(s.tr)
+        s.testb.clicked.connect(s.test_send)
+        s.cards.append(c3)
+
+    def load(s):
+        wa = (s.app.cfg.get("whatsapp") or {})
+        s.enabled.setChecked(bool(wa.get("enabled", True)))
+        s.transport.setCurrentIndex(max(0, s.transport.findData(wa.get("backend", "dry_run"))))
+        s.webhook.setText(wa.get("webhook_url", "")); s.save_secret.setText(wa.get("webhook_secret", ""))
+        s.token.setText(wa.get("token", "")); s.pid.setText(wa.get("phone_number_id", "")); s.cc.setText(wa.get("default_country_code", ""))
+        s.refresh_contacts()
+
+    def collect(s, cfg=None):
+        cfg = cfg if cfg is not None else s.app.cfg
+        wa = dict(cfg.get("whatsapp") or {})
+        wa.update(enabled=s.enabled.isChecked(), backend=s.transport.currentData() or "dry_run",
+                  webhook_url=s.webhook.text().strip(), webhook_secret=s.save_secret.text(),
+                  token=s.token.text(), phone_number_id=s.pid.text().strip(), default_country_code=s.cc.text().strip())
+        cfg["whatsapp"] = wa
+        normalize_backend(cfg)
+        return cfg
+
+    def refresh_contacts(s):
+        s.contacts.clear()
+        contacts = s.tool.load_contacts()
+        for c in contacts: s.contacts.addItem(f"{c['name']}  ·  {c.get('phone') or 'no number'}")
+        if not contacts: s.contacts.addItem("No contacts yet - add one above.")
+
+    def add_contact(s):
+        ok, msg = s.tool.add_contact(s.cname.text(), s.cphone.text())
+        if not ok: QMessageBox.warning(s.app.settings, "WhatsApp", msg); return
+        s.cname.clear(); s.cphone.clear(); s.refresh_contacts()
+
+    def remove_contact(s):
+        it = s.contacts.currentItem()
+        if it is None or "  ·  " not in it.text(): return
+        name = it.text().split("  ·  ")[0]
+        if QMessageBox.question(s.app.settings, "Remove contact", f"Remove {name} from the WhatsApp contacts?") != QMessageBox.StandardButton.Yes: return
+        s.tool.remove_contact(name); s.refresh_contacts()
+
+    def import_csv(s):
+        path, _ = QFileDialog.getOpenFileName(s.app.settings, "Import contacts", "", "CSV (*.csv);;All files (*)")
+        if not path: return
+        ok, msg = s.tool.import_csv(path)
+        s.refresh_contacts(); (QMessageBox.information if ok else QMessageBox.warning)(s.app.settings, "WhatsApp contacts", msg)
+
+    def test_send(s):
+        s.collect(s.app.cfg)
+        who, msg = s.test_to.text().strip(), s.test_msg.text().strip() or "Test message from AI Overlay"
+        if not who: s.tr.setText("Enter a contact name or a phone number first."); return
+        s.tr.setText("Sending…"); s.testb.setEnabled(False)
+
+        def work():
+            try: r = s.tool.execute({"do": "whatsapp", "to": who, "message": msg}, s.app.cfg)
+            except Exception as ex: r = None
+            text = (r.message + ("  " + r.needs_input if r.needs_input else "")) if r is not None else f"Unexpected error: {ex}"
+            s.tested.emit(text)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_tested(s, text):
+        s.tr.setText(text); s.testb.setEnabled(True)
+
+
 class Settings(QDialog):
-    PAGES = ["General", "Providers", "API keys", "Voice", "Display", "Orb", "Memory", "Connections", "Data"]
-    ICONS = {"General": "⚙", "Providers": "🧠", "API keys": "🔑", "Voice": "🎙", "Display": "🖥", "Orb": "🔮", "Memory": "💾", "Connections": "🔗", "Data": "📦"}
+    PAGES = ["General", "Providers", "Models", "API keys", "Voice", "Display", "Orb", "Memory", "Connections", "Messaging", "Data"]
+    ICONS = {"General": "⚙", "Providers": "🧠", "Models": "💻", "API keys": "🔑", "Voice": "🎙", "Display": "🖥", "Orb": "🔮", "Memory": "💾", "Connections": "🔗", "Messaging": "💬", "Data": "📦"}
 
     def __init__(s, app):
         super().__init__(); s.app = app; s.recording = None; s.provs = []; s.krows = []; s._ids = []
+        s.models = ModelPanel(app); s.messaging = MessagingPanel(app); s.messaging.tested.connect(s.messaging.on_tested)
         s.setWindowTitle("AI Overlay - Settings"); s.setMinimumSize(920, 620); s.resize(1020, 700); s.setStyleSheet(SETTINGS_QSS)
         root = QVBoxLayout(s); root.setContentsMargins(22, 22, 22, 16); root.setSpacing(14)
         body = QHBoxLayout(); body.setSpacing(22); root.addLayout(body, 1)
@@ -463,7 +983,7 @@ class Settings(QDialog):
         for name in s.PAGES: s.nav.addItem(f"{s.ICONS[name]}   {name}")
         sv.addWidget(s.nav, 1); body.addWidget(side)
         s.stack = QStackedWidget(); body.addWidget(s.stack, 1)
-        for build in (s._general, s._providers, s._apikeys, s._voice, s._display, s._orb, s._memory, s._connections, s._data): s.stack.addWidget(build())
+        for build in (s._general, s._providers, s._models, s._apikeys, s._voice, s._display, s._orb, s._memory, s._connections, s._messaging, s._data): s.stack.addWidget(build())
         s.nav.currentRowChanged.connect(s.stack.setCurrentIndex); s.nav.setCurrentRow(0)
 
         sep = QFrame(); sep.setObjectName("sep"); sep.setFixedHeight(1); root.addWidget(sep)
@@ -508,6 +1028,12 @@ class Settings(QDialog):
         rb = QPushButton("Reset counters"); rb.clicked.connect(lambda: (s.app.ov.usage.reset(), s.p_usage())); v2.addWidget(rb, 0, Qt.AlignmentFlag.AlignLeft)
         s.utimer = QTimer(s); s.utimer.timeout.connect(lambda: s.isVisible() and s.p_usage()); s.utimer.start(2000)
         return mk_page("Providers", c, c2)
+
+    def _models(s):
+        return mk_page("Models", *s.models.cards)
+
+    def _messaging(s):
+        return mk_page("Messaging", *s.messaging.cards)
 
     def _apikeys(s):
         c1, s.kform, _ = mk_card("Model providers", "One key per provider. Leave empty for local servers (Ollama, LM Studio).")
@@ -811,6 +1337,7 @@ class Settings(QDialog):
         s.vault_ai.setChecked(bool(c.get("vault_ai", True))); s.vsess.setCurrentIndex(max(0, s.vsess.findData(int(c.get("vault_session_min", 5)))))
         s._snap = {k: c.get(k) for k in s.VOICE_KEYS}; s._saved = False; s.refresh_voices(); s.vault_status()
         s.refresh_displays(c.get("display", "cursor")); s.memory_panel.refresh(); s.load_conns(); s.status.setText("")
+        s.models.load(); s.messaging.load()
         s._orb_loading = True
         normalize_orb(c)
         s.opos.setCurrentIndex(max(0, s.opos.findData(c.get("orb_position", "bottom-right"))))
@@ -927,6 +1454,9 @@ class Settings(QDialog):
         return len(parts) == 1 and parts[0].startswith("f") and parts[0][1:].isdigit()
 
     def save(s):
+        s.models.apply(); s.messaging.collect(s.app.cfg)
+        try: s.app.ov.update_mode()
+        except Exception: pass
         combos = {k: s.edits[k].text().strip().lower() for k, _ in HK_LABELS}
         for k, c in combos.items():
             if c and not s.valid(c):

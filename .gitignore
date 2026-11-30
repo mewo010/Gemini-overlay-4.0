@@ -9,3 +9,9 @@ vault.bin
 .env
 .venv/
 venv/
+models/
+*.gguf
+*.gguf.part
+whatsapp_contacts.json
+whatsapp_outbox.jsonl
+local_model.log

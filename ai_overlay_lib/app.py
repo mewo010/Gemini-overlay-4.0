@@ -43,11 +43,13 @@ class App(QObject):
         QGuiApplication.instance().screenRemoved.connect(lambda _: s.on_screens_changed())
         s.toggle.connect(s.ov.toggle); s.summ.connect(s.ov.hotkey_summarize); s.area.connect(s.ov.hotkey_area)
         s.stop.connect(s.ov.emergency_stop); s.ov.open_settings.connect(s.show_settings); s.ov.open_conn.connect(lambda: s.show_settings("Connections"))
+        s.ov.open_models.connect(lambda: s.show_settings("Models"))
         pm = QPixmap(32, 32); pm.fill(Qt.GlobalColor.transparent)
         p = QPainter(pm); p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setBrush(QColor("#8ab4f8")); p.setPen(Qt.PenStyle.NoPen); p.drawEllipse(4, 4, 24, 24); p.end()
         s.tray = QSystemTrayIcon(QIcon(pm)); m = QMenu()
-        for label, fn in (("Open overlay", lambda: s.ov.open_overlay()), ("Canvas", s.ov.show_canvas), ("Check for updates", lambda: s.check_updates(manual=True)), ("Settings", s.show_settings), ("Quit", qapp.quit)):
+        for label, fn in (("Open overlay", lambda: s.ov.open_overlay()), ("Canvas", s.ov.show_canvas), ("AI mode / set up…", s.show_setup),
+                          ("Check for updates", lambda: s.check_updates(manual=True)), ("Settings", s.show_settings), ("Quit", qapp.quit)):
             a = QAction(label, m); a.triggered.connect(lambda _, fn=fn: fn()); m.addAction(a)
         s.tray.setContextMenu(m); s.tray.setToolTip("AI Overlay"); s.tray.show(); s._menu = m
         s.apply_hotkeys()
@@ -56,7 +58,8 @@ class App(QObject):
         s.hub = ConnectorHub(s.cfg); s.ov.hub = s.hub
         s.hub.notice.connect(s.on_notice); s.hub.replied.connect(s.ov.on_replied); s.hub.status.connect(s.settings.on_conn_status)
         s.tray.messageClicked.connect(s.open_notifications); QTimer.singleShot(1500, s.hub.apply)
-        if not s.ov.providers(): s.show_settings()
+        if not s.cfg.get("setup_done"): QTimer.singleShot(350, s.start_setup)      # first run: choose local model or API
+        elif not s.ov.providers(): s.show_settings()
 
     # ---------- connected apps ----------
     def on_notice(s, n):
@@ -101,6 +104,21 @@ class App(QObject):
 
     def on_screens_changed(s):
         s.settings.refresh_displays(); s.ov.apply_display()
+
+    def show_setup(s):
+        """The startup screen, also reachable from the tray and Settings > Models. True when the user finished it."""
+        w = SetupWizard(s)
+        ok = bool(w.exec())
+        if ok:
+            s.ov.update_mode()
+            try: s.settings.models.load(); s.settings.models.refresh()
+            except Exception: pass
+            s.ov.note.emit("Using " + s.ov.backend_name())
+        return ok
+
+    def start_setup(s):
+        if s.show_setup(): return
+        if not s.ov.providers() and not s.ov.local.selected_path(): s.show_settings("Models")   # nothing usable yet: let them add a key or model
 
     def show_settings(s, page=None):
         w = s.settings

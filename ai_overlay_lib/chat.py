@@ -10,6 +10,9 @@ from .orb_animation import should_hover_expand, ORB_CLOCK_RATE
 from .chat_animation import *
 from .ai import (provider_chain, build_body, build_parts, stream_chat, AIError, trim_history, gemini_model,
                  TOTAL_TIMEOUT, MAX_ATTEMPTS, PROVIDER_READY_TIMEOUT)
+from .scanner import scan_file
+from .tools import run_tool, parse_whatsapp_command
+from .local_models import LocalModelManager
 
 # ---------- main overlay ----------
 CONTROL = {"click", "move", "drag", "scroll", "type", "key", "wait"}
@@ -20,13 +23,14 @@ CONTROL = {"click", "move", "drag", "scroll", "type", "key", "wait"}
 class Overlay(QWidget):
     partial = pyqtSignal(int, str); finished = pyqtSignal(int, bool); heard = pyqtSignal(int, str)
     ai_cur = pyqtSignal(int, int, str); open_conn = pyqtSignal(); gui_sig = pyqtSignal(object)
-    acts_done = pyqtSignal(int, object); note = pyqtSignal(str); open_settings = pyqtSignal(); served = pyqtSignal(int, str); launched = pyqtSignal(int, object, object); fast = pyqtSignal(int, object, str)
+    acts_done = pyqtSignal(int, object); note = pyqtSignal(str); open_settings = pyqtSignal(); open_models = pyqtSignal(); served = pyqtSignal(int, str); launched = pyqtSignal(int, object, object); fast = pyqtSignal(int, object, str)
     W_BASE, DRAWER_W, H_COMPACT, H_FULL = 1040, 300, 132, 540
     W = property(lambda s: s.W_BASE + (s.DRAWER_W if getattr(s, "_drawer_on", False) else 0))   # grows when the notification drawer is open
 
     def __init__(s, cfg, memory, vault):
         super().__init__()
         s.cfg, s.memory, s.vault = cfg, memory, vault
+        s.local = LocalModelManager(cfg); s.file_ctx = None      # local model runtime + the file scanned for the next message
         s.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
         s.setMinimumSize(0, 0)          # the window must be able to shrink to the orb, so the chat can grow out of it
         s.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -60,6 +64,10 @@ class Overlay(QWidget):
 
         top = QHBoxLayout(); s.orb = Orb(); top.addWidget(s.orb)
         s.status = QLabel("Ready - tap 🎤 or type"); top.addWidget(s.status, 1)
+        s.mode_lbl = QLabel(""); s.mode_lbl.setObjectName("mode"); s.mode_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        s.mode_lbl.setToolTip("Active AI backend. Click to switch between a local model and the cloud API.")
+        s.mode_lbl.mousePressEvent = lambda e: (s.close_overlay(), QTimer.singleShot(260, s.open_models.emit))
+        top.addWidget(s.mode_lbl)
         s.b_sum = QPushButton("Summarize"); s.b_area = QPushButton("Select area")
         s.b_exp = QPushButton("Explain"); s.b_tr = QPushButton("Translate")
         s.b_scr = QPushButton("Screen control"); s.b_scr.setCheckable(True)
@@ -91,10 +99,12 @@ class Overlay(QWidget):
         cx = QPushButton("✕"); cx.setObjectName("chipx"); cx.setFixedSize(26, 26); cx.setToolTip("Remove the area"); cx.clicked.connect(lambda: s.set_region(None)); cv.addWidget(cx, 0, Qt.AlignmentFlag.AlignTop)
         lay.addWidget(s.chip)
         bot = QHBoxLayout(); s.edit = QLineEdit(); s.edit.setPlaceholderText("Ask anything, or just speak…")
-        s.b_att = QPushButton("📎"); s.b_att.setFixedWidth(36); s.b_att.setToolTip("Attach an image file to this message")
+        s.b_att = QPushButton("📎"); s.b_att.setFixedWidth(36)
+        s.b_att.setToolTip("Scan a file (image, PDF, text, code, log, CSV, archive) or an image to attach")
         s.b_mic = QPushButton("🎤"); s.b_mic.setFixedWidth(40)
         bot.addWidget(s.edit, 1); bot.addWidget(s.b_att); bot.addWidget(s.b_mic); lay.addLayout(bot)
         s.setStyleSheet(overlay_qss(chat_color(s.cfg)))
+        s.update_mode()
 
         s.b_x.clicked.connect(s.close_overlay)
         s.b_set.clicked.connect(s.request_settings)
@@ -563,6 +573,9 @@ class Overlay(QWidget):
         if listen is None: listen = s.cfg.get("listen_mode", "manual") == "auto"      # default: the mic only turns on when YOU tap it
         if listen: s.start_listening()
         else: s.set_state("idle", "Ready - tap 🎤 or type")
+        s.update_mode()
+        if str(s.cfg.get("backend") or "api") == "local" and not s.local.selected_path():
+            s.note.emit("No local model installed yet - download one in Settings > Models, or switch to the API.")
 
     def close_overlay(s):
         s._render_timer.stop(); s._stream_dirty = False; s._watchdog.stop()
@@ -714,25 +727,49 @@ class Overlay(QWidget):
         else:
             s._hover_m = None
 
+    IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".ico", ".avif"}
+    SCAN_FILTER = ("Supported files (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.pdf *.txt *.md *.markdown *.log *.csv *.tsv "
+                   "*.json *.yaml *.yml *.xml *.html *.css *.py *.js *.ts *.tsx *.jsx *.java *.go *.rs *.cs *.cpp *.c *.h "
+                   "*.sql *.sh *.bat *.ps1 *.docx *.xlsx *.zip *.tar *.gz *.7z);;All files (*)")
+
     def attach_file(s):
-        """Attach an image file to the next message (works with or without Screen control)."""
-        path, _ = QFileDialog.getOpenFileName(s, "Attach an image", "",
-                                              "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif)")
-        if not path: return
+        """Pick a local file. Images are attached to the message; everything else is scanned and summarised first."""
+        path, _ = QFileDialog.getOpenFileName(s, "Scan a file", "", s.SCAN_FILTER)
+        if path: s.scan_path(path)
+
+    def scan_path(s, path):
+        """Scan a local file (typed path or picked file), show a structured summary, and hold it for the next message."""
+        path = os.path.abspath(os.path.expanduser(str(path).strip().strip('"')))
+        if not os.path.isfile(path):
+            s.note.emit(f"No file at {path}"); s.set_state("idle", "File not found"); return
+        ext = os.path.splitext(path)[1].lower()
+        if ext in s.IMAGE_EXTS:
+            try:
+                if os.path.getsize(path) > 25 * 1024 * 1024:
+                    s.note.emit("That image is larger than 25 MB - pick a smaller file."); return
+                pix = QPixmap(path)
+            except Exception as ex:
+                s.note.emit(f"Could not read that image ({str(ex)[:80]})."); return
+            if not pix.isNull():
+                if max(pix.width(), pix.height()) > 4096:
+                    pix = pix.scaled(4096, 4096, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                s.file_ctx = None; s.region_rect = None
+                s.set_region(pix, title="Image attached to this message")
+                if s.isVisible() and not s._collapsed: s.expand(activate=True)
+                s.set_state("idle", "Image attached - ask your question")
+                return
+        limit = max(1, int(s.cfg.get("scan_max_mb", 8))) * 1024 * 1024
         try:
-            if os.path.getsize(path) > 25 * 1024 * 1024:
-                s.note.emit("That image is larger than 25 MB - pick a smaller file."); return
-            pix = QPixmap(path)
+            scan = scan_file(path, max_bytes=limit)
         except Exception as ex:
-            s.note.emit(f"Could not read that image ({str(ex)[:80]})."); return
-        if pix.isNull():
-            s.note.emit("That file is not a readable image."); return
-        if max(pix.width(), pix.height()) > 4096:
-            pix = pix.scaled(4096, 4096, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        s.region_rect = None
-        s.set_region(pix, title="Image attached to this message")
+            s.note.emit(f"Could not scan that file ({str(ex)[:100]})."); return
+        if scan.error:
+            s.note.emit(scan.error); s.set_state("idle", "Could not scan that file"); return
+        s.file_ctx = scan
+        s.region = None; s.region_rect = None; s.set_region(None)
+        s.out.setMarkdown(scan.report_md()); s.out.show()
         if s.isVisible() and not s._collapsed: s.expand(activate=True)
-        s.set_state("idle", "Image attached - ask your question")
+        s.set_state("idle", f"Scanned {scan.name} - ask your question" + (" (risks flagged)" if scan.risks else ""))
 
     # --- AI cursor ---
     def _refresh_screens(s):
@@ -963,13 +1000,19 @@ class Overlay(QWidget):
     # --- asking ---
     def submit_text(s):
         t = s.edit.text().strip()
-        if t: s.edit.clear(); s.user_ask(text=t)
+        if not t: return
+        s.edit.clear()
+        m = re.match(r"^(?:/scan|/file|scan file|scan)\s+(.+)$", t, re.I)
+        typed = os.path.expanduser((m.group(1) if m else t).strip().strip('"'))
+        if m or os.path.isfile(typed):       # a path (or "/scan <path>") is a file scan, not a chat message
+            s.scan_path(typed); return
+        s.user_ask(text=t)
 
     def user_ask(s, text=None, audio=None):
         s._notice_only = False; s.repairs = 0; s.recoveries = 0
         s.target_scr = infer_target_screen(text) if text else None           # auto-pick the monitor the request is about
         if text and not audio:
-            fa = fast_media(text) or fast_intent(text)
+            fa = fast_media(text) or fast_intent(text) or parse_whatsapp_command(text)
             if fa: s.req += 1; s.run_fast(fa, text); return                    # instant, no model round-trip
         if s.b_scr.isChecked():                                    # live mode: always a fresh screenshot
             s.set_state("thinking", "Looking at your screen…")
@@ -979,8 +1022,45 @@ class Overlay(QWidget):
             s.ask(text=text, audio=audio, pix=s.region)
 
     def providers(s):
-        """Eligible providers exactly in the order shown in Settings (the single priority source)."""
-        return provider_chain(s.cfg["providers"])
+        """Eligible providers in priority order: the local model first in Local / Auto mode, then the API list.
+
+        A local runtime that is not up yet never leaves the user with a dead overlay: the saved API providers
+        answer this request while the local server starts in the background. Local mode says so; Auto mode is
+        silent, because falling back there is the whole point.
+        """
+        api = provider_chain(s.cfg["providers"])
+        mode = str(s.cfg.get("backend") or "api")
+        if mode not in ("local", "auto") or getattr(s, "local", None) is None: return api
+        local = s.local.provider()
+        if local is not None: return [local] + api
+        if not s.local.server_running():
+            s.local.ensure_provider_async()
+        if not api:
+            s.note.emit("No local model is ready - download one in Settings > Models, or add an API key.")
+            return []
+        s.note.emit("Local model is not ready yet - using the saved API provider for this request." if mode == "local"
+                    else "Auto: the local model is idle - using the API provider.")
+        return api
+
+    def backend_name(s):
+        """Short, honest description of the backend that would answer right now (the overlay header)."""
+        mode = str(s.cfg.get("backend") or "api")
+        if mode in ("local", "auto"):
+            p = s.local.provider()
+            if p is not None:
+                model = os.path.splitext(os.path.basename(s.local.selected_path() or ""))[0] or p.get("model", "local")
+                return ("⚡ Local · " if mode == "local" else "⚡ Auto · ") + model[:26]
+            if s.local.selected_path():
+                return "⚡ Local · model ready" if mode == "local" else "⚡ Auto · local idle"
+            return "⚡ Local · no model" if mode == "local" else "☁ Auto · API"
+        provs = [p for p in (s.cfg.get("providers") or []) if p.get("enabled", True)]
+        return ("☁ " + str(provs[0].get("name") or "API")) if provs else "☁ No API key"
+
+    def update_mode(s):
+        lbl = getattr(s, "mode_lbl", None)
+        if lbl is None: return
+        lbl.setText(s.backend_name())
+        lbl.setToolTip("Active AI backend. Click to switch between a local model and the cloud API.")
 
     def system_prompt(s, kind, screen, img, attach=None):
         """`img` may be a (width, height) tuple: the screenshot only needs encoding in the worker thread.
@@ -1021,7 +1101,12 @@ class Overlay(QWidget):
         if not auto: s.speaker.stop(); s.step = 0; s.stop_ev.clear(); s.recoveries = 0; s.fail_streak = False; s.exec_lines = []; s._exec_render()
         s._last_auto = auto; s.req += 1; rid = s.req; provs = s.providers(); s._answer_with = ""
         if not provs:
-            s.set_state("idle", "No provider"); s.partial.emit(rid, "⚠️ Add a provider + API key in ⚙ Settings → Providers."); return
+            s.set_state("idle", "No provider"); s.partial.emit(rid, "⚠️ Add a provider + API key in ⚙ Settings → Providers, or download a local model in Settings → Models."); return
+        fctx = s.file_ctx if kind == "chat" else None
+        shown = text
+        if fctx is not None:                 # a scanned file travels with the next message, then stops being attached
+            text = ((text or "") + "\n\n" + fctx.prompt_block(int(s.cfg.get("scan_max_mb", 8)) * 1024)).strip()
+            s.file_ctx = None
         # Copy the pixmaps once on the GUI thread, then scale/grid/encode in the worker: a 4K screenshot
         # used to block the UI while it was smoothly resized and base64-encoded.
         img = (pix.toImage() if hasattr(pix, "toImage") else pix) if pix is not None else None
@@ -1037,7 +1122,8 @@ class Overlay(QWidget):
             s._map = {"mode": "screen", "sc": s._sc, **s.meta}
         elif img is not None and getattr(s, "region_rect", None) is not None:
             s._map = {"mode": "region", "rect": QRect(s.region_rect), "iw": max(1, img_size[0]), "ih": max(1, img_size[1])}
-        note = text or "(spoken question)"
+        note = shown or "(spoken question)"
+        if fctx is not None: note += f" [file scanned: {fctx.name}]"
         if img is not None: note += " [screen attached]"
         if att is not None: note += " [image attached]"
         s.pending = {"role": "user", "content": note}; s.reply = ""; s.kind = kind
@@ -1090,7 +1176,7 @@ class Overlay(QWidget):
                     text = transcribe(s.cfg, audio) if remote else local_transcribe(audio)
                     if not text: s.partial.emit(rid, "⚠️ Didn't catch that."); s.finished.emit(rid, False); return
                     audio = None; s.heard.emit(rid, text)
-                    fa = fast_media(text) or fast_intent(text)
+                    fa = fast_media(text) or fast_intent(text) or parse_whatsapp_command(text)
                     if fa: s.fast.emit(rid, fa, text); return
                 except Exception as ex:
                     if not native: s.partial.emit(rid, f"⚠️ I couldn't turn your speech into text ({str(ex)[:120]}). Type your request, or add a speech-to-text key in Settings → Voice."); s.finished.emit(rid, False); return
@@ -1325,7 +1411,7 @@ class Overlay(QWidget):
         screen_on = s.b_scr.isChecked()
         if s.blocked():
             s.after(rid, ["refused: Settings is open - no automation runs while you edit settings"], False); return
-        risky = [a for a in acts if a["do"] in CONTROL or a["do"] in ("close_app", "move_window", "ui_click", "ui_type")]
+        risky = [a for a in acts if a["do"] in CONTROL or a["do"] in ("close_app", "move_window", "ui_click", "ui_type", "whatsapp")]
         if s.cfg["confirm_actions"] and risky:
             desc = "\n".join(f"• {a['do']} {json.dumps({k: v for k, v in a.items() if k != 'do'})[:80]}" for a in risky)
             if QMessageBox.question(None, "Allow actions?", "The assistant wants to:\n" + desc) != QMessageBox.StandardButton.Yes:
@@ -1363,6 +1449,8 @@ class Overlay(QWidget):
                     if pr: procs.append(pr)
                     if a.get("query") and screen_on: look = True
             elif k == "youtube": jobs.append(lambda a=a: youtube_job(a, screen_on))
+            elif k == "whatsapp":
+                jobs.append(lambda a=a: (lambda r: (r.as_action_result()[0], False))(run_tool(a, s.cfg, BASE)))
             elif k in ("ui_list", "ui_click", "ui_type"): jobs.append(lambda a=a: ui_job(a))
             elif k == "move_window": results.append(move_window(a.get("monitor", "secondary"), str(a.get("title", ""))))
             else: results.append(s.do_local(a))

@@ -132,7 +132,46 @@ DEFAULTS = {
     "orb_theme_shared": True,        # one colour for the orb AND the chat; off = each has its own accent
     "chat_color": "#6c8cf5",         # accent of the opened chat panel (only used when orb_theme_shared is off)
     "board_speak": True,             # read the whiteboard explanation steps aloud
+    "backend": "api",                # api = the provider list below | local = an offline local model | auto = local when ready, API otherwise
+    "setup_done": False,             # the startup screen (local vs API) has been completed
+    "local_model": "",               # GGUF file inside models/ (or an absolute path) for the llama.cpp runtime
+    "local_runtime": "auto",         # auto | llama (llama-server) | ollama
+    "local_port": 8080,              # port of the local llama.cpp server on 127.0.0.1
+    "local_ctx": 4096,               # context window used when the local server starts
+    "local_ollama_model": "",        # Ollama tag to use (empty = first installed model)
+    "whatsapp": {                    # the WhatsApp action tool; real sending needs a transport in Settings > Messaging
+        "enabled": True, "backend": "dry_run", "webhook_url": "", "webhook_secret": "",
+        "token": "", "phone_number_id": "", "default_country_code": ""},
+    "scan_max_mb": 8,                # local file scans read at most this much of a text file
 }
+
+
+def normalize_backend(cfg):
+    """Validate the inference backend, local runtime and WhatsApp tool settings IN PLACE.
+
+    A hand-edited or older config can therefore never point the app at an unknown backend or a runtime it
+    cannot start; the value is repaired here instead of failing later inside a request.
+    """
+    mode = str(cfg.get("backend", "api")).strip().lower()
+    cfg["backend"] = mode if mode in ("api", "local", "auto") else "api"
+    cfg["setup_done"] = _as_bool(cfg.get("setup_done"), False)
+    cfg["local_runtime"] = str(cfg.get("local_runtime", "auto")).strip().lower()
+    if cfg["local_runtime"] not in ("auto", "llama", "ollama"): cfg["local_runtime"] = "auto"
+    cfg["local_port"] = _as_int(cfg.get("local_port", 8080), 8080, 1024, 65535)
+    cfg["local_ctx"] = _as_int(cfg.get("local_ctx", 4096), 4096, 512, 65536)
+    cfg["local_model"] = str(cfg.get("local_model") or "").strip()
+    cfg["local_ollama_model"] = str(cfg.get("local_ollama_model") or "").strip()
+    cfg["scan_max_mb"] = _as_int(cfg.get("scan_max_mb", 8), 8, 1, 64)
+    wa = dict(DEFAULTS.get("whatsapp") or {})
+    saved = cfg.get("whatsapp")
+    if isinstance(saved, dict): wa.update({k: saved[k] for k in wa if k in saved})
+    wa["enabled"] = _as_bool(wa.get("enabled"), True)
+    wa["backend"] = str(wa.get("backend") or "dry_run").strip().lower()
+    if wa["backend"] not in ("dry_run", "webhook", "cloud"): wa["backend"] = "dry_run"
+    for k in ("webhook_url", "webhook_secret", "token", "phone_number_id", "default_country_code"):
+        wa[k] = str(wa.get(k) or "").strip()
+    cfg["whatsapp"] = wa
+    return cfg
 HK_LABELS = [("hk_toggle", "Open / close overlay"), ("hk_summarize", "Summarize screen"),
              ("hk_area", "Select area"), ("hk_stop", "EMERGENCY STOP (cancel actions)")]
 def new_http_session():
@@ -266,11 +305,14 @@ def orb_rect(cfg, screen, size=None):
 
 
 def load_cfg():
-    cfg = copy.deepcopy(DEFAULTS)
+    cfg = copy.deepcopy(DEFAULTS); saved = {}
     for path in dict.fromkeys((BUNDLED_CFG, CFG_PATH)):
         if os.path.exists(path):
-            try: cfg.update(json.load(open(path, encoding="utf-8")))
-            except Exception: pass
+            try: data = json.load(open(path, encoding="utf-8"))
+            except Exception: data = {}
+            if isinstance(data, dict): saved.update(data); cfg.update(data)
+    if "setup_done" not in saved and (cfg.get("providers") or cfg.get("local_model")):
+        cfg["setup_done"] = True       # an already configured install never sees the first-run screen again
     legacy = {k: cfg.pop(k, "") for k in ("api_key", "model", "gemini_key", "gemini_model")}   # v1 settings -> providers
     legacy_added = False
     if not cfg["providers"]:
@@ -284,12 +326,14 @@ def load_cfg():
         try: save_cfg(cfg)                 # persist ids once, so usage stays attached across restarts
         except Exception: pass
     normalize_orb(cfg)
+    normalize_backend(cfg)
     return cfg
 
 
 def save_cfg(cfg):
     normalize_providers(cfg)                          # ids must be persisted with the list order
     normalize_orb(cfg)                                # never persist a value that could hide the orb
+    normalize_backend(cfg)                            # never persist an unusable backend / tool setting
     json.dump(cfg, open(CFG_PATH, "w", encoding="utf-8"), indent=2)
 
 
@@ -349,6 +393,7 @@ ACTIONS_DOC = """ACTIONS - to do something on the user's computer, write your sh
 - plot {exprs:["sin(x)","x**2"], xmin, xmax, ymin?, ymax?, clear?}: functions of x (explicit *, functions sin cos tan asin acos atan sinh cosh tanh exp log ln sqrt abs pi e).
 - draw {shapes:[...], clear?, view?:[xmin,xmax,ymin,ymax]}: math coords, y up, default x -10..10. Shapes: triangle {points,labels?,color?,fill?}, polygon {points} or {n,cx,cy,r}, circle {cx,cy,r}, ellipse {cx,cy,rx,ry}, rect {x,y,w,h}, line {x1,y1,x2,y2}, point {x,y,label}, text {x,y,text}.
 - spotify {cmd:"pause"|"play"|"ensure_playing"|"next"|"previous"|"restart"|"volume_up"|"volume_down"|"mute"} or {query:"song / artist / playlist", kind?:"track|artist|playlist|album"}: transport keys are instant. A query plays through the Spotify API if connected, otherwise it only opens the search and YOU must click. After clicking Play or double-clicking a song row, END THE SAME BLOCK with {do:"spotify",cmd:"ensure_playing"} - it reads the real state, presses Play if paused and names what plays. Browsing is NOT playing.
+- whatsapp {to, message}: send a WhatsApp text. `to` is a saved contact name or a phone number. If the person is ambiguous or the message is unclear, ask ONE short question instead of guessing.
 - youtube {query}: finds the first YouTube result and opens that video.
 - ui_list {window}, ui_click {window,name}, ui_type {window,name?,text}: control an app through UI Automation - no mouse, no focus change. Use ui_list first, then ui_click/ui_type; fall back to click/type if it says it can't.
 - login {site?,label?}: sign in with a saved vault login; a local prompt may ask the user. Report only the real result (signed in / already / wrong password / needs the user). Never retry after a wrong password; use login, never vault_get type. Never ask for a password.
@@ -381,7 +426,7 @@ BOARD_DOC = ("\n\nWHITEBOARD MODE: first say ONE short spoken sentence. Then add
              "Do not emit any action blocks for this request.")
 
 # ---------- action parsing / speech text helpers ----------
-KNOWN_ACTIONS = {"open_app", "close_app", "remember", "forget", "vault_get", "login", "plot", "draw", "spotify", "youtube", "ui_list", "ui_click",
+KNOWN_ACTIONS = {"open_app", "close_app", "remember", "forget", "vault_get", "login", "plot", "draw", "spotify", "youtube", "whatsapp", "ui_list", "ui_click",
                  "ui_type", "move_window", "click", "move", "drag", "scroll", "type", "key", "wait", "observe"}
 ACT_RE = re.compile(r"```[ \t]*(?:actions?|json|tool_call|tool)?[ \t]*\n?(.*?)```", re.S | re.I)      # tolerant: models often fence actions as ```json
 OPEN_FENCE_RE = re.compile(r"```[ \t]*(?:actions?|json|tool_call|tool)?[ \t]*\n?(?:\s*[\[{][^`]*)?\Z", re.I)
@@ -495,8 +540,10 @@ def parse_board(text):
 
 _FAIL = re.compile(r"not moved|\bfail(?:ed|ure|s)?\b|\brefused\b|\bdeclined\b|\bunknown\b|\bno window\b|\bno (?:text field|control|accessible)|couldn't|could not|\bunable\b|"
                    r"not found|timed out|\bstopped\b|\bskipped\b|still open|still paused|nothing found|\binstall\b|\bdenied\b|can't|\bwrong\b|\brejected\b|not installed|"
-                   r"not running|no saved login|manual only|cancel+ed|\berror\b|\bnot signed\b", re.I)
-_WAIT = re.compile(r"still loading|unverified|can't read spotify|needs you|in progress|waiting for you|check the screen", re.I)
+                   r"not running|no saved login|manual only|cancel+ed|\berror\b|\bnot signed\b|\bnot sent\b", re.I)
+_WAIT = re.compile(r"still loading|unverified|can't read spotify|needs you|in progress|waiting for you|check the screen|"
+                   r"dry run|which one|who should i|no phone number|i don't have a contact|add it in settings|what should the message say|"
+                   r"turned off|is off in settings", re.I)
 
 
 def classify(msg):
@@ -518,6 +565,7 @@ def describe(a):
             "scroll": "Scroll", "type": "Type text", "key": f"Press {str(a.get('keys', ''))[:20]}", "wait": "Wait", "observe": "Look at the screen",
             "login": f"Sign in to {n or 'the current site'}", "vault_get": f"Use saved login {n}", "youtube": f"Play “{n}” on YouTube",
             "spotify": f"Spotify: {a.get('cmd') or n}", "move_window": "Move window", "plot": "Draw a plot", "draw": "Draw shapes",
+            "whatsapp": f"Message {a.get('to') or a.get('contact') or 'a contact'} on WhatsApp",
             "remember": "Remember that", "forget": "Forget that", "ui_click": f"Click “{n}”", "ui_type": "Type into a field", "ui_list": "List controls"}.get(k, k)
 
 
