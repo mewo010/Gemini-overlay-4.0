@@ -51,155 +51,50 @@ def px_room(c, R):
 
 
 def paint_black_hole(p, c, R, accent, aura, clock, think=0.0, glow=1.0, waves=0.0, level=0.0, burst=0.0):
-    """A miniature black hole drawn as a flat 2D illustration.
+    """A black hole drawn with exactly two elements: a flat black disc and the aura around it.
 
-    Layers, back to front: a soft atmosphere in the aura's own colour, a flat tilted accretion disk, a thin
-    photon ring, a FLAT near-black event horizon (a vertical two-stop gradient, never an offset sphere
-    highlight), a hollow energy core built from crisp concentric rings, the near half of the disk passing in
-    front, and finally the opening shockwave / voice rings. `think` (0..1) brightens and speeds the core up;
-    `burst` (1 -> 0) plays the opening. Depth comes from layering and opacity, not from 3D shading.
+    The disc is pure black, perfectly circular and flat 2D - no shading, no highlight, no outline, no rings.
+    The aura is one smooth radial glow in its own colour that surrounds the disc, fading to nothing at its edge.
+    The orb colour only tints the innermost light just outside the horizon (a soft hue, never a band), so the
+    two colours stay independently configurable and neither can change the other.
+
+    `think`, `glow`, `waves`/`level` and the opening `burst` change the aura's brightness and spread only: a
+    slow breath at rest, a little more light while thinking/listening/speaking, a short flash when the orb
+    appears. Nothing here adds a shape - there is never a ring, a disk, an arc or a second circle.
     """
     accent = QColor(accent) if QColor(accent).isValid() else QColor("#6c8cf5")
     aura = QColor(aura) if QColor(aura).isValid() else QColor(accent)
-    light = accent.lighter(158)
-    pale = accent.lighter(215)
-    think = _clamp01(float(think))
-    burst = _clamp01(float(burst))
+    think, burst = _clamp01(think), _clamp01(burst)
+    waves, level = _clamp01(waves), _clamp01(level)
     flash = burst * burst
-    breath = 1.0 + 0.03 * math.sin(clock * 1.6)
+    breath = math.sin(clock * 0.85)                            # one slow, calm cycle
+    swell = 1.0 + 0.030 * breath + 0.022 * flash               # the aura gently expands and contracts
+    heat = (0.90 + 0.24 * think + 0.16 * (glow - 1.0) + 0.10 * waves * (0.4 + 0.6 * level)) \
+        * (1.0 + 0.13 * breath + 0.50 * flash)                 # ... and brightens/dims as it breathes
     room = px_room(c, R)
 
-    # --- atmosphere: a wide, soft aura in its OWN colour (independent of the core) ---
-    ar = min(R * (2.15 + 0.05 * think + 0.16 * flash) * breath, room)
+    # --- the aura: one smooth radial glow, brightest at the horizon, fading to nothing ---
+    ar = min(R * 2.05 * swell, room)
     g = QRadialGradient(c, ar)
-    g.setColorAt(0.00, _rgba(aura, (52 + 18 * think + 40 * flash) * glow))
-    g.setColorAt(0.44, _rgba(aura, (24 + 12 * think + 24 * flash) * glow))
-    g.setColorAt(0.76, _rgba(aura, 7 * glow))
-    g.setColorAt(1.00, _rgba(aura, 0))
+    for t, a in ((0.00, 0.00), (0.30, 0.12), (0.455, 1.00), (0.57, 0.58),
+                 (0.72, 0.26), (0.87, 0.085), (1.00, 0.00)):
+        g.setColorAt(t, _rgba(aura, 94 * a * heat))
     p.setPen(Qt.PenStyle.NoPen); p.setBrush(g); p.drawEllipse(c, ar, ar)
 
-    # a faint, even atmosphere edge: a flat ring, not a shaded sphere rim
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(QPen(_rgba(aura, 20 * glow), max(0.8, R * 0.045)))
-    p.drawEllipse(c, R * 1.58 * breath, R * 1.58 * breath)
+    # --- the orb colour: a quiet tint on the inner light only; the wide atmosphere stays pure aura ---
+    if (accent.rgb() & 0xFFFFFF) != (aura.rgb() & 0xFFFFFF):
+        ig = QRadialGradient(c, R * 1.62)
+        ig.setColorAt(0.00, _rgba(accent, 0))
+        ig.setColorAt(0.60, _rgba(accent, 0))
+        ig.setColorAt(0.79, _rgba(accent, 30 * heat))
+        ig.setColorAt(1.00, _rgba(accent, 0))
+        p.setBrush(ig); p.drawEllipse(c, R * 1.62, R * 1.62)
 
-    # --- accretion disk: flat tilted ellipses stroked with a sweeping colour ---
-    p.save(); p.translate(c); p.rotate(-16)
-    rx, ry = R * 1.92, R * 0.46
-    boost = think + 0.6 * flash
-    for k, (sc, width, alpha) in enumerate(((1.00, 0.19, 115), (0.85, 0.10, 180), (1.13, 0.045, 55))):
-        sweep = QConicalGradient(QPointF(0, 0), math.degrees(clock * (0.55 + 1.1 * think) * (1 if k % 2 == 0 else -1)))
-        sweep.setColorAt(0.00, _rgba(accent, 0))
-        sweep.setColorAt(0.14, _rgba(light, alpha * (0.55 + 0.45 * boost)))
-        sweep.setColorAt(0.36, _rgba(accent, alpha * 0.85))
-        sweep.setColorAt(0.60, _rgba(accent, alpha * 0.20))
-        sweep.setColorAt(0.82, _rgba(accent, 0))
-        sweep.setColorAt(1.00, _rgba(accent, 0))
-        pen = QPen(QBrush(sweep), max(0.9, R * width), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
-        p.setPen(pen); p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawEllipse(QRectF(-rx * sc, -ry * sc, rx * sc * 2, ry * sc * 2))
-    p.restore()
-
-    # --- one hot bead travelling along the disk ---
-    ang = clock * (0.9 + 1.4 * think)
-    dx, dy = math.cos(ang) * rx * 0.98, math.sin(ang) * ry * 0.98
-    tilt = math.radians(-16)
-    bx, by = c.x() + dx * math.cos(tilt) - dy * math.sin(tilt), c.y() + dx * math.sin(tilt) + dy * math.cos(tilt)
-    bead = QRadialGradient(QPointF(bx, by), R * 0.14)
-    bead.setColorAt(0, _rgba(QColor(255, 255, 255), 110 + 70 * boost))
-    bead.setColorAt(0.42, _rgba(light, 100))
-    bead.setColorAt(1, _rgba(accent, 0))
-    p.setPen(Qt.PenStyle.NoPen); p.setBrush(bead); p.drawEllipse(QPointF(bx, by), R * 0.14, R * 0.14)
-
-    # --- photon ring: one even rim plus a brighter arc that turns slowly ---
-    pr = R * 1.02
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(QPen(_rgba(aura, 48 + 24 * think + 34 * flash), max(0.8, R * 0.02)))
-    p.drawEllipse(c, pr, pr)
-    rim = QConicalGradient(QPointF(c.x(), c.y()), math.degrees(-clock * 0.8))
-    rim.setColorAt(0.00, _rgba(light, 24))
-    rim.setColorAt(0.18, _rgba(pale, 200 + 50 * boost))
-    rim.setColorAt(0.42, _rgba(accent, 120 + 50 * boost))
-    rim.setColorAt(0.70, _rgba(accent, 26))
-    rim.setColorAt(1.00, _rgba(light, 24))
-    p.setPen(QPen(QBrush(rim), max(1.0, R * 0.05), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-    p.drawEllipse(c, pr, pr)
-
-    # --- event horizon: a FLAT dark disc (symmetric vertical gradient, no off-centre sphere highlight) ---
-    sy, ey = c.y() - R, c.y() + R
-    flat = QLinearGradient(QPointF(c.x(), sy), QPointF(c.x(), ey))
-    flat.setColorAt(0.00, QColor(12, 14, 20))
-    flat.setColorAt(0.55, QColor(6, 7, 11))
-    flat.setColorAt(1.00, QColor(2, 2, 5))
-    p.setPen(Qt.PenStyle.NoPen); p.setBrush(flat); p.drawEllipse(c, R, R)
-
-    # a faint even inner edge, so the disc reads as a clean 2D shape
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(QPen(_rgba(light, 30 + 22 * think), max(0.7, R * 0.014)))
-    p.drawEllipse(c, R * 0.992, R * 0.992)
-
-    # --- energy core: one luminous ring around a dark heart (never a bullseye of concentric circles) ---
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    for width, alpha in ((R * 0.16, 40 + 28 * think), (R * 0.075, 54 + 30 * think)):
-        p.setPen(QPen(_rgba(accent, alpha + 30 * flash), max(0.8, width)))
-        p.drawEllipse(c, R * 0.58, R * 0.58)                          # soft two-pass halo
-    halo = QConicalGradient(QPointF(c.x(), c.y()), math.degrees(clock * 26))
-    halo.setColorAt(0.00, _rgba(pale, 190 + 50 * boost))
-    halo.setColorAt(0.28, _rgba(accent, 150 + 40 * boost))
-    halo.setColorAt(0.55, _rgba(accent, 110))
-    halo.setColorAt(0.80, _rgba(pale, 160))
-    halo.setColorAt(1.00, _rgba(pale, 190 + 50 * boost))
-    p.setPen(QPen(QBrush(halo), max(0.9, R * 0.042), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-    p.drawEllipse(c, R * 0.58, R * 0.58)                              # the crisp, slowly turning core
-    # a quiet, even tint inside the ring (no centre hotspot, no extra rings)
-    inner = QRadialGradient(c, R * 0.56)
-    inner.setColorAt(0.00, _rgba(accent, 0))
-    inner.setColorAt(0.55, _rgba(accent, 9 + 9 * think))
-    inner.setColorAt(0.92, _rgba(accent, 20 + 14 * think))
-    inner.setColorAt(1.00, _rgba(accent, 0))
-    p.setPen(Qt.PenStyle.NoPen); p.setBrush(inner); p.drawEllipse(c, R * 0.56, R * 0.56)
-
-    # --- the near half of the disk passes IN FRONT of the shadow: that is what makes it a black hole ---
-    p.save(); p.translate(c); p.rotate(-16)
-    front = QConicalGradient(QPointF(0, 0), math.degrees(clock * (0.55 + 1.1 * think) + 1.6))
-    front.setColorAt(0.00, _rgba(accent, 38))
-    front.setColorAt(0.18, _rgba(light, 120 + 60 * boost))
-    front.setColorAt(0.40, _rgba(accent, 165 + 50 * boost))
-    front.setColorAt(0.62, _rgba(accent, 38))
-    front.setColorAt(1.00, _rgba(accent, 38))
-    p.setPen(QPen(QBrush(front), max(0.9, R * 0.09), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.drawArc(QRectF(-rx * 0.86, -ry * 0.86, rx * 1.72, ry * 1.72), 180 * 16, 180 * 16)
-    p.restore()
-
-    # --- opening shockwave: one clean ring leaving the horizon, thinning and fading as it goes ---
-    if burst > 0.01:
-        e = _ease_out(1.0 - burst)
-        wr = min(R * (1.08 + 1.15 * e), room)
-        fade = (1.0 - e) ** 1.6
-        for width, a in ((0.16, 62), (0.045, 175)):
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(_rgba(light, a * fade), max(0.8, R * width * (1.0 - 0.6 * e))))
-            p.drawEllipse(c, wr, wr)
-
-    # --- gentle voice rings while speaking, in the aura colour ---
-    if waves > 0.01:
-        amp = R * (0.05 + min(1.0, level * 2.5) * 0.08)
-        for k in range(2):
-            rad = R * (1.30 + k * 0.20) + 2.4 * math.sin(clock * 2.0 + k)
-            path = QPainterPath()
-            for i in range(73):
-                th = 2 * math.pi * i / 72
-                rr = rad + amp * math.sin(5 * th + clock * 2.6 + k * 1.4)
-                pt = QPointF(c.x() + rr * math.cos(th), c.y() + rr * math.sin(th))
-                path.moveTo(pt) if i == 0 else path.lineTo(pt)
-            path.closeSubpath()
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(_rgba(aura, (110 - k * 40) * waves), max(1.0, R * (0.07 - k * 0.02))))
-            p.drawPath(path)
+    # --- the black hole itself: one flat, pure black circle, and nothing else ---
+    p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor(0, 0, 0)); p.drawEllipse(c, R, R)
 
 class Orb(QWidget):
-    """The small black hole in the chat's top row, tinted with the chat accent so the panel matches the big orb."""
+    """The small black hole in the chat's top row: a black disc with its aura, matching the collapsed orb."""
     def __init__(s):
         super().__init__(); s.setFixedSize(46, 46); s.mode = "idle"; s.level = 0.0; s.t = 0.0
         s.color = QColor("#6c8cf5"); s.aura = QColor("#6c8cf5"); s._last = None
@@ -226,12 +121,12 @@ class Orb(QWidget):
 
 
 class AIOrb(QWidget):
-    """The collapsed overlay: a small, mysterious black hole docked where you like.
+    """The collapsed overlay: a pure black circle inside a soft, glowing aura, docked where you like.
 
-    A near-black core, a coloured accretion disk, a photon ring and a soft aura in its own colour. Hovering
-    brightens it and opens the overlay; dragging docks it in a new place. When the AI thinks, the disk turns
-    faster and the aura breathes. When it appears it fades and scales in with a single shockwave ring
-    (call `play_open()` to replay that at any time).
+    Two elements only - the flat black disc and the aura around it. Hovering brightens the aura and opens the
+    overlay; dragging docks it in a new place. When the AI thinks or speaks the aura brightens and swells a
+    little. When it appears it fades and scales in with a brief flash of the aura (call `play_open()` to
+    replay that at any time). The disc itself never moves, turns or changes.
     """
     clicked = pyqtSignal(); move_by = pyqtSignal(int, int); released = pyqtSignal()
 
@@ -253,7 +148,7 @@ class AIOrb(QWidget):
         s.anim.timeout.connect(s._tick)              # runs only while the orb is actually on screen
 
     def play_open(self):
-        """Replay the opening: soft fade/scale-in, glow flash and one shockwave ring."""
+        """Replay the opening: a soft fade/scale-in with a brief flash of the aura."""
         self.appear = 0.0; self._open_t = 0.0; self.burst = 1.0
 
     def _tick(s):
@@ -268,7 +163,7 @@ class AIOrb(QWidget):
             s.burst = 1.0 - _smooth(s._open_t)
         else:
             s.burst = 0.0
-        # the disk spins up a little during the opening, then settles back
+        # the aura breathes a touch faster during the opening, then settles back
         s.clock += (ORB_CLOCK_RATE + ORB_THINK_RATE * s.think + 2.0 * s.burst) * dt
         s.bob = 1.2 * math.sin(s.clock * 0.55)
         s.update()

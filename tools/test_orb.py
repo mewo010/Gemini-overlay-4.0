@@ -1,7 +1,8 @@
-"""Orb render checks: the 2D black hole's flat centre, independent aura, energy core and widget sizing.
+"""Orb render checks: one pure black disc, one soft aura, and nothing else.
 
-These are pixel checks on the real painter, not a screenshot review: they prove the centre stays dark, the aura
-colour is independent from the energy colour, and the orb still renders at its configured size.
+These are pixel checks on the real painter. They prove the requested design literally: the disc is pure black
+at every point inside the horizon, the light falls off monotonically at every angle outside it (so there is no
+ring, disk, arc or outline to find), the aura surrounds the circle evenly, and the two colours are independent.
 """
 import math, os, sys, types
 
@@ -36,40 +37,84 @@ def render(accent, aura, **kw):
     img = QImage(SIZE, SIZE, QImage.Format.Format_ARGB32)
     img.fill(QColor(0, 0, 0, 0))
     p = QPainter(img); p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    paint_black_hole(p, C, R, QColor(accent), QColor(aura), 1.7, **kw)
+    paint_black_hole(p, C, R, QColor(accent), QColor(aura), kw.pop("clock", 1.7), **kw)
     p.end()
     return img
 
 
-def px(img, x, y):
-    c = img.pixelColor(int(round(x)), int(round(y)))
+def at(img, rad, deg=0.0):
+    a = math.radians(deg)
+    c = img.pixelColor(int(round(C.x() + rad * math.cos(a))), int(round(C.y() + rad * math.sin(a))))
     return c.red(), c.green(), c.blue(), c.alpha()
 
 
-red_blue = render("#ff3355", "#2255ff")          # red energy core, blue aura
-check("the event horizon has a flat dark centre", max(px(red_blue, C.x(), C.y())[:3]) < 44, px(red_blue, C.x(), C.y()))
-# the centre must be dark at several points, not just one authored pixel
-dark = [max(px(red_blue, C.x() + dx, C.y() + dy)[:3]) for dx, dy in ((0, 0), (6, 0), (0, 7), (-7, -4))]
-check("the dark centre covers the whole middle of the disc", max(dark) < 60, dark)
+def around(img, rad, n=24):
+    return [at(img, rad, 360.0 * i / n)[3] for i in range(n)]
 
-outer = px(red_blue, C.x() + 1.86 * R, C.y())
-check("the aura is visible around the orb", outer[3] > 0 and outer[2] > outer[0], outer)
-aura_red = render("#ff3355", "#ff3355")          # aura changed only
-outer2 = px(aura_red, C.x() + 1.86 * R, C.y())
-check("the aura colour is independent from the energy colour", outer2[0] > outer2[2] and outer2[0] > outer[0], (outer, outer2))
 
-core_red = px(render("#ff3355", "#2255ff"), C.x() + 0.60 * R, C.y())
-core_green = px(render("#33dd66", "#2255ff"), C.x() + 0.60 * R, C.y())
-check("the energy core follows the accent colour", core_red[0] > core_red[1] and core_green[1] > core_green[0], (core_red, core_green))
+red_blue = render("#ff3355", "#2255ff")          # red orb colour, blue aura
+aura_blue = "#2255ff"
 
-# the same renderer is used for the chat's small orb and the collapsed overlay orb
+
+# ---------- 1. the black centre: pure black, flat, over the whole disc ----------
+inner, bad = [], []
+for i in range(24):
+    for frac in (0.0, 0.35, 0.7, 0.93):
+        px = at(red_blue, R * frac, 15.0 * i)
+        inner.append(px)
+        if px != (0, 0, 0, 255): bad.append((round(R * frac, 1), 15 * i, px))
+check("the event horizon is pure black across the whole disc", not bad, bad[:3])
+check("the disc covers its full radius", at(red_blue, R * 0.90, 0.0) == (0, 0, 0, 255), at(red_blue, R * 0.90, 0.0))
+
+# no internal detail at all: every sample inside is the exact same pixel value
+check("the disc has no internal rings, shading or highlight", len(set(inner)) == 1, sorted(set(inner))[:4])
+
+
+# ---------- 2. nothing but the aura outside: one smooth falloff, every angle ----------
+prof, bumps = [], 0
+for i in range(24):
+    prev = 255
+    for step in range(1, 21):                       # 1.05R .. 2.00R, sampled finely at every angle
+        a = at(red_blue, R * (1.05 + 0.95 * step / 20.0), 360.0 * i / 24)[3]
+        if a > prev + 2: bumps += 1                  # a brighter pixel further out would be a ring
+        prev = a
+        prof.append(a)
+check("the light only falls off outside the disc (no ring, disk or outline)", bumps == 0, bumps)
+check("the aura fades to nothing at its edge", prof[-1] <= 4 and max(prof) > 60, (prof[-1], max(prof)))
+
+# ---------- 3. the aura surrounds the whole circle evenly ----------
+ring = around(red_blue, R * 1.35)
+check("the aura surrounds the circle on every side", min(ring) > 12 and max(ring) / max(1, min(ring)) < 1.15,
+      (min(ring), max(ring)))
+
+# ---------- 4. the two colours are independent ----------
+blue_outer, red_outer = at(red_blue, R * 1.7), at(render("#ff3355", "#ff3355"), R * 1.7)
+check("the aura follows the aura colour", blue_outer[2] > blue_outer[0] and red_outer[0] > red_outer[2],
+      (blue_outer, red_outer))
+other_accent = at(render("#33dd66", aura_blue), R * 1.9)      # orb colour changed only
+check("changing the orb colour never changes the aura", other_accent == at(red_blue, R * 1.9),
+      (at(red_blue, R * 1.9), other_accent))
+inner_red, inner_green = at(red_blue, R * 1.25), at(render("#33dd66", aura_blue), R * 1.25)
+check("the orb colour still shows in the inner light", inner_red != inner_green, (inner_red, inner_green))
+
+# ---------- 5. animation changes the glow only ----------
+idle, thinking = render("#6c8cf5", "#ec4899", clock=0.0), render("#6c8cf5", "#ec4899", clock=0.0, think=1.0)
+check("thinking brightens the aura", at(thinking, R * 1.3)[3] > at(idle, R * 1.3)[3],
+      (at(idle, R * 1.3), at(thinking, R * 1.3)))
+check("the black centre never changes with the animation",
+      at(thinking, R * 0.6) == (0, 0, 0, 255) and
+      at(render("#6c8cf5", "#ec4899", clock=3.0, think=1.0, glow=1.4, waves=1.0, level=0.9), R * 0.6) == (0, 0, 0, 255))
+
+# ---------- 6. the same renderer feeds the chat's small orb and the overlay orb ----------
 a = Orb(); a.set_colors(QColor("#8b5cf6"), QColor("#0ea5e9")); shot = a.grab()
-check("the chat orb renders at its fixed size", (not shot.isNull()) and a.width() == 46 and a.height() == a.width(), (shot.size(), a.size()))
+check("the chat orb renders at its fixed size", (not shot.isNull()) and a.width() == 46 and a.height() == a.width(),
+      (shot.size(), a.size()))
 big = AIOrb(96, "#10b981", "#ec4899"); before = big.width(); big.set_colors(QColor("#f97316"), QColor("#94a3b8"))
-check("the overlay orb keeps its configured size after a colour change", big.width() == before == 96 and not big.grab().isNull(), big.size())
+check("the overlay orb keeps its configured size after a colour change",
+      big.width() == before == 96 and not big.grab().isNull(), big.size())
 
 smoke = render("#6c8cf5", "#ec4899", think=1.0, glow=1.4, waves=1.0, level=0.8, burst=1.0)
-check("the animated states (thinking / speaking / opening) render", not smoke.isNull() and px(smoke, C.x(), C.y())[3] > 0)
+check("every animated state (thinking / speaking / opening) renders", not smoke.isNull() and at(smoke, 0.0)[3] > 0)
 
 print("\n%d PASS / %d FAIL" % (passed[0], len(fails)))
 sys.exit(1 if fails else 0)

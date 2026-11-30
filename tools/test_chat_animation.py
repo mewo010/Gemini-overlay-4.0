@@ -39,6 +39,26 @@ for i in range(1001):
     prev = f
 check("surface only ever grows, and moves smoothly", ok and steps < 4.0)
 
+# ---------- the chat must emerge FROM the orb, not appear beside it ----------
+ocx, ocy = core[0] + core[2] / 2, core[1] + core[3] / 2
+f = ca.compute_morph(0.02, core, panel, True)
+check("the unfold starts centred on the orb's disc",
+      abs(f.x + f.w / 2 - ocx) < 0.5 and abs(f.y + f.h / 2 - ocy) < 0.5, (f.x + f.w / 2 - ocx, f.y + f.h / 2 - ocy))
+f = ca.compute_morph(0.30, core, panel, True)
+check("it grows outward from the orb on all four sides",
+      f.x < core[0] - 1 and f.y < core[1] - 1 and f.x + f.w > core[0] + core[2] + 1 and f.y + f.h > core[1] + core[3] + 1,
+      (f.x, f.y, f.x + f.w, f.y + f.h))
+check("it is still centred on the orb while it first grows", abs(f.x + f.w / 2 - ocx) < 25, abs(f.x + f.w / 2 - ocx))
+f = ca.compute_morph(0.55, core, panel, True)
+check("it glides away from the orb's spot as it grows", abs(f.x + f.w / 2 - ocx) > 40, abs(f.x + f.w / 2 - ocx))
+check("the first frame is fully transparent (no white flash)", ca.compute_morph(0.0, core, panel, True).alpha < 1e-9)
+
+mirror = True
+for q in (0.1, 0.25, 0.4, 0.55, 0.7, 0.85):
+    o = ca.compute_morph(q, core, panel, True); c = ca.compute_morph(1.0 - q, panel, core, False)
+    mirror &= all(abs(u - v) < 1e-6 for u, v in ((o.x, c.x), (o.y, c.y), (o.w, c.w), (o.h, c.h), (o.radius, c.radius)))
+check("opening and closing follow the same path", mirror)
+
 e = ca.compute_morph(1.0, panel, core, False, True)
 check("fold ends on the orb core with the orb opaque and the surface gone", e.alpha < 1e-9 and abs(e.orb_k - 1) < 1e-9)
 

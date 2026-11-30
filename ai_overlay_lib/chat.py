@@ -280,7 +280,7 @@ class Overlay(QWidget):
     # --- the orb <-> chat morph ---
     def _orb_core(s):
         """The orb's event horizon in global coordinates: where the surface is born and where it ends."""
-        o = s.orb_rect(); R = s.big.width() * 0.23 * 0.96
+        o = s.orb_rect(); R = s.big.width() * 0.23               # exactly the disc AIOrb paints
         cx, cy = o.x() + o.width() / 2.0, o.y() + o.height() / 2.0
         return (cx - R, cy - R, 2 * R, 2 * R)
 
@@ -301,7 +301,7 @@ class Overlay(QWidget):
         if win != s.geometry(): s.setGeometry(win)
         s._surface_g = (f.x, f.y, f.w, f.h)
         s._ghost_rect = QRectF(f.x - win.x(), f.y - win.y(), f.w, f.h)
-        s._ghost_fx = (f.radius, f.alpha, f.orb_k, f.orb_scale)
+        s._ghost_fx = (f.radius, f.alpha, f.orb_k, f.orb_scale, f.p)
         s.update()
 
     def morph(s, outward, done=None, ms=OPEN_MS, orb=True, to=None, start=None):
@@ -949,13 +949,16 @@ class Overlay(QWidget):
         paint_bloom(p, origin, s.size(), accent, s._bloom)
         p.setOpacity(alpha)
         paint_panel_frame(p, r, rad, accent, hover=(0.0 if ghost else s._chat_hv))
-        if ghost: paint_ghost_surface(p, r, rad, surf)
+        if ghost:
+            # the rim and the fine details only appear once the surface has grown up: no outline on a newborn chat
+            paint_ghost_surface(p, r, rad, surf, edge=smootherstep(((s._ghost_fx[4] if live else 1.0) - 0.22) / 0.42))
         p.setOpacity(1.0)
         if live and s._ghost_fx[2] > 0.003:                        # the orb itself, dissolving into / condensing out of the surface
             b = s.big; R = b.width() * 0.23 * (1.0 + 0.035 * b.hv)
             glow = 1.0 + 0.30 * b.hv + (0.25 if b.mode == "listening" else 0.0)
             paint_orb_handoff(p, QPointF(origin.x(), origin.y() + b.bob), R, b.color, b.aura, b.clock,
-                              s._ghost_fx[2], s._ghost_fx[3], think=b.think, glow=glow)
+                              s._ghost_fx[2], s._ghost_fx[3], think=b.think, glow=glow,
+                              waves=1.0 if b.mode == "speaking" else 0.0, level=b.level)
 
     # --- asking ---
     def submit_text(s):
