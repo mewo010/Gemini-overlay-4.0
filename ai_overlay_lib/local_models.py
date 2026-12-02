@@ -21,6 +21,16 @@ try:
 except Exception:            # pragma: no cover - requests is a project dependency
     requests = None
 
+try:                         # same package at runtime; also importable when this file is loaded standalone
+    from . import ollama_setup
+except Exception:           # pragma: no cover
+    try:
+        import ollama_setup
+    except Exception:
+        ollama_setup = None
+
+PROBE_TTL = 2.5              # seconds a runtime probe stays valid; the UI never waits on a socket
+
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HF_BASE = "https://huggingface.co"
 
@@ -73,7 +83,13 @@ class LocalModelManager:
         self.dir = os.path.join(self.base, "models")
         self._proc = None
         self._starting = False
+        self._start_lock = threading.Lock()
         self._lock = threading.Lock()
+        # One shared, short-lived cache of the runtime probe. Every caller (header label, Settings, a request)
+        # used to perform its own HTTP round-trip, on the GUI thread, which is what made the overlay stutter.
+        self._probe = {"t": 0.0, "llama": False, "ollama": [], "ollama_up": False}
+        self._probe_lock = threading.Lock()
+        self._probing = False
 
     # ---------- storage ----------
     def ensure_dir(self):
@@ -245,25 +261,110 @@ class LocalModelManager:
         port = int(self.cfg.get("local_port") or 8080)
         return f"http://127.0.0.1:{max(1024, min(65535, port))}"
 
-    def server_healthy(self, timeout=0.6):
+    # ---------- fast runtime probing (never on the UI thread) ----------
+    def _probe_fresh(self):
+        with self._probe_lock:
+            return (time.time() - self._probe["t"]) < PROBE_TTL
+
+    def probe(self, force=False, timeout=0.6):
+        """Cached {llama, ollama, ollama_up} snapshot. A cold cache is refreshed here at most once per TTL.
+
+        The results are shared, so a request, the header chip and Settings polling all reuse one probe instead
+        of adding three blocking HTTP calls to the GUI thread.
+        """
+        if not force and self._probe_fresh(): return dict(self._probe)
+        with self._probe_lock:
+            if self._probing and not force: return dict(self._probe)
+            self._probing = True
+        try:
+            llama = False
+            if requests is not None:
+                try:
+                    llama = requests.get(self.server_url() + "/v1/models", timeout=timeout).status_code == 200
+                except Exception:
+                    llama = False
+            up, tags = False, []
+            if ollama_setup is not None:
+                up = ollama_setup.daemon_running(timeout=timeout)
+                if up: tags = ollama_setup.models(timeout=timeout)
+            elif requests is not None:
+                try:
+                    r = requests.get("http://127.0.0.1:11434/api/tags", timeout=timeout)
+                    up = r.status_code == 200
+                    if up: tags = [m.get("name") for m in (r.json().get("models") or []) if m.get("name")]
+                except Exception:
+                    pass
+            with self._probe_lock:
+                self._probe = {"t": time.time(), "llama": bool(llama), "ollama": tags or [], "ollama_up": bool(up)}
+        finally:
+            with self._probe_lock:
+                self._probing = False
+        with self._probe_lock:
+            return dict(self._probe)
+
+    def refresh_async(self):
+        """Refresh the probe off the GUI thread (Settings calls this on its timer)."""
+        if self._probe_fresh(): return None
+        with self._probe_lock:
+            if self._probing: return None
+        t = threading.Thread(target=self.probe, kwargs={"force": True}, daemon=True, name="runtime-probe")
+        t.start(); return t
+
+    def snapshot(self):
+        """The cached probe WITHOUT refreshing it - safe to call from a paint/status/timer slot."""
+        with self._probe_lock:
+            return dict(self._probe)
+
+    def _live_llama(self, timeout=0.8):
+        """A real check, only for worker threads (start_server's readiness loop)."""
         if requests is None: return False
         try:
-            r = requests.get(self.server_url() + "/v1/models", timeout=timeout)
-            return r.status_code == 200
+            return requests.get(self.server_url() + "/v1/models", timeout=timeout).status_code == 200
         except Exception:
             return False
 
+    def server_healthy(self, timeout=0.6):
+        """Whether llama-server answers, from the shared cache (no network per call)."""
+        if requests is None: return False
+        return bool(self.snapshot()["llama"])
+
     def ollama_models(self):
-        if requests is None: return []
-        try:
-            r = requests.get("http://127.0.0.1:11434/api/tags", timeout=0.6)
-            if r.status_code != 200: return []
-            return [m.get("name") for m in (r.json().get("models") or []) if m.get("name")]
-        except Exception:
-            return []
+        """Installed Ollama tags, from the shared cache."""
+        return list(self.snapshot()["ollama"] or [])
+
+    def ollama_running(self):
+        return bool(self.snapshot()["ollama_up"])
+
+    def ollama_installed(self):
+        return bool(ollama_setup.binary()) if ollama_setup is not None else False
+
+    def ollama_model(self):
+        """The configured Ollama tag, or the first installed one, or the small default."""
+        tag = str(self.cfg.get("local_ollama_model") or "").strip()
+        have = self.ollama_models()
+        if tag and tag in have: return tag
+        return have[0] if have else (ollama_setup.DEFAULT_MODEL if ollama_setup is not None else "qwen2.5:0.5b")
+
+    def ensure_ollama(self, model=None, on_status=None, on_progress=None, cancel=None, allow_install=True):
+        """Install/start Ollama and make sure a model exists. Returns (ok, message); never raises."""
+        if ollama_setup is None: return False, "The Ollama helper module is missing."
+        ok, msg = ollama_setup.ensure(model or self.ollama_model(), on_status=on_status, on_progress=on_progress,
+                                      cancel=cancel, allow_install=allow_install)
+        self.invalidate_probe()
+        if ok:
+            self.cfg["local_runtime"] = "ollama"
+            tag = model or self.ollama_model()
+            self.cfg["local_ollama_model"] = tag
+        return ok, msg
+
+    def invalidate_probe(self):
+        with self._probe_lock: self._probe = {"t": 0.0, "llama": False, "ollama": [], "ollama_up": False}
 
     def status(self):
-        """(state, detail) where state is running | stopped | no-binary | no-model | ollama | unavailable."""
+        """(state, detail) where state is running | stopped | no-binary | no-model | ollama | unavailable.
+
+        Reads the cached probe only: Settings polls this every 2.5 s and must never block the GUI thread.
+        """
         runtime = str(self.cfg.get("local_runtime") or "auto")
         if runtime in ("auto", "llama"):
             if self.server_healthy(): return "running", "llama.cpp is answering on " + self.server_url()
@@ -276,12 +377,16 @@ class LocalModelManager:
         if runtime == "ollama" or runtime == "auto":
             models = self.ollama_models()
             if models: return "ollama", "Ollama is running with " + ", ".join(models[:4])
-            if runtime == "ollama": return "unavailable", "Ollama is not answering on 127.0.0.1:11434."
+            if not self.ollama_installed():
+                return "ollama-missing", "Ollama is not installed. Use “Set up Ollama automatically” to install and start it."
+            if not self.ollama_running():
+                return "ollama-stopped", "Ollama is installed but not running. Use “Start local server” to start it."
+            if runtime == "ollama": return "no-model", "Ollama is running but has no model yet. Use “Set up Ollama automatically” to pull one."
         return "unavailable", "No local runtime is available yet."
 
     def start_server(self, wait=60.0, on_log=None):
         """Start llama-server for the selected GGUF and wait until it answers. Returns the base URL."""
-        if self.server_healthy(): return self.server_url()
+        if self._live_llama(): return self.server_url()
         binary = self.llama_binary()
         if not binary: raise ModelError("llama-server was not found. Put llama-server.exe in a “llama” folder next to the app.")
         model = self.selected_path()
@@ -305,7 +410,8 @@ class LocalModelManager:
                 except Exception: pass
                 self._proc = None
                 raise ModelError("llama-server stopped right after starting" + (f": {tail.strip()[:200]}" if tail else "."))
-            if self.server_healthy(timeout=0.8):
+            if self._live_llama(timeout=0.8):
+                self.invalidate_probe()
                 if on_log: on_log("llama.cpp is ready on " + self.server_url())
                 return self.server_url()
             time.sleep(0.5)
@@ -337,46 +443,77 @@ class LocalModelManager:
                 "vision": False, "audio": False, "local": True, "daily_limit": 0}
 
     def resolve_runtime(self):
-        """Which local runtime would serve a request right now: 'llama', 'ollama' or ''."""
+        """Which local runtime could serve a request: 'llama', 'ollama' or ''. Uses the cached probe only."""
         runtime = str(self.cfg.get("local_runtime") or "auto")
+        p = self.snapshot()
         if runtime in ("auto", "llama"):
-            if self.server_healthy(): return "llama"
-            if runtime == "llama" or self.llama_binary(): return "llama"     # can be started
+            if p["llama"]: return "llama"
+            if runtime == "llama" or (self.llama_binary() and self.selected_path()): return "llama"   # can be started
         if runtime in ("auto", "ollama"):
-            models = self.ollama_models()
-            if models: return "ollama"
+            if p["ollama"]: return "ollama"
+            if runtime == "ollama" and p["ollama_up"]: return "ollama"
         return ""
 
     def provider(self):
-        """A chat provider for the active local runtime, or None when it cannot answer yet."""
+        """A chat provider for the active local runtime, or None when it cannot answer yet.
+
+        Deliberately read-only and non-blocking: it reads the shared probe cache. When the cache is cold a
+        background refresh is scheduled, so the caller can decide immediately instead of freezing the UI.
+        """
         rt = self.resolve_runtime()
         if rt == "llama":
             if not self.server_healthy(): return None                        # caller may start it first
             model = os.path.splitext(os.path.basename(self.selected_path() or "local"))[0] or "local"
             return self.provider_dict("Local model (llama.cpp)", self.server_url(), model)
         if rt == "ollama":
-            tag = str(self.cfg.get("local_ollama_model") or "").strip()
-            models = self.ollama_models()
-            tag = tag if tag in models else (models[0] if models else "qwen2.5:0.5b")
+            if not self.ollama_running(): return None
+            tag = self.ollama_model()
             return self.provider_dict("Local model (Ollama)", "http://127.0.0.1:11434/v1", tag)
+        self.refresh_async()
         return None
 
-    def ensure_provider_async(self, on_done=None):
-        """Start the runtime in the background when needed, then report the provider (or why not)."""
-        if self._starting or self.server_running(): return
+    def ensure_provider_async(self, on_done=None, allow_install=False):
+        """Bring the selected local runtime up in the background, then report the provider (or why not).
+
+        One flow for both runtimes: start llama-server for a GGUF, or start the Ollama daemon. Installation is
+        only performed when `allow_install` is set (the setup dialog passes True); a request never installs
+        software silently. The guard is a lock plus try/finally so a crashed worker cannot leave the manager
+        permanently 'starting' (which used to make Local mode appear stuck on the API).
+        """
+        with self._start_lock:
+            if self._starting or self.server_running(): return None
+            self._starting = True
 
         def work():
-            self._starting = True
             err = ""
             try:
-                if self.resolve_runtime() == "llama" and not self.server_healthy():
+                self.probe(force=True)                # worker thread: this is the one place a real probe runs
+                rt = self.resolve_runtime()
+                if rt == "llama" and not self._live_llama():
                     self.start_server()
+                elif rt == "ollama" and not self.ollama_running():
+                    ok, msg = self.ensure_ollama(allow_install=allow_install)
+                    if not ok: err = msg
+                elif not rt:
+                    if self.ollama_installed():
+                        ok, msg = self.ensure_ollama(allow_install=allow_install)
+                        if not ok: err = msg
+                    elif self.llama_binary() and self.selected_path():
+                        self.start_server()
+                    else:
+                        err = ("Ollama is not installed" if ollama_setup is not None
+                               else "No local runtime is available.")
             except Exception as ex:
-                err = str(ex)
+                err = str(ex)[:200]
+            finally:
+                self.invalidate_probe()
+                with self._start_lock: self._starting = False
             prov = None if err else self.provider()
-            self._starting = False
             if on_done:
                 try: on_done(prov, err)
                 except Exception: pass
-        self._starting = True
-        threading.Thread(target=work, daemon=True).start()
+        t = threading.Thread(target=work, daemon=True, name="local-runtime-start")
+        t.start(); return t
+
+    def starting(self):
+        return bool(self._starting)

@@ -24,6 +24,7 @@ class Overlay(QWidget):
     partial = pyqtSignal(int, str); finished = pyqtSignal(int, bool); heard = pyqtSignal(int, str)
     ai_cur = pyqtSignal(int, int, str); open_conn = pyqtSignal(); gui_sig = pyqtSignal(object)
     acts_done = pyqtSignal(int, object); note = pyqtSignal(str); open_settings = pyqtSignal(); open_models = pyqtSignal(); served = pyqtSignal(int, str); launched = pyqtSignal(int, object, object); fast = pyqtSignal(int, object, str)
+    local_setup_needed = pyqtSignal(); scan_done = pyqtSignal(int, object, str)
     W_BASE, DRAWER_W, H_COMPACT, H_FULL = 1040, 300, 132, 540
     W = property(lambda s: s.W_BASE + (s.DRAWER_W if getattr(s, "_drawer_on", False) else 0))   # grows when the notification drawer is open
 
@@ -66,7 +67,7 @@ class Overlay(QWidget):
         s.status = QLabel("Ready - tap 🎤 or type"); top.addWidget(s.status, 1)
         s.mode_lbl = QLabel(""); s.mode_lbl.setObjectName("mode"); s.mode_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
         s.mode_lbl.setToolTip("Active AI backend. Click to switch between a local model and the cloud API.")
-        s.mode_lbl.mousePressEvent = lambda e: (s.close_overlay(), QTimer.singleShot(260, s.open_models.emit))
+        s.mode_lbl.mousePressEvent = lambda e: s.mode_menu()      # one click = API / Local / Auto, no trip to Settings
         top.addWidget(s.mode_lbl)
         s.b_sum = QPushButton("Summarize"); s.b_area = QPushButton("Select area")
         s.b_exp = QPushButton("Explain"); s.b_tr = QPushButton("Translate")
@@ -116,6 +117,7 @@ class Overlay(QWidget):
         s.partial.connect(s.on_partial); s.finished.connect(s.on_finished); s.heard.connect(s.on_heard)
         s.ai_cur.connect(s.on_ai_cursor); s.gui_sig.connect(lambda fn: fn())
         s.acts_done.connect(s.on_acts_done); s.note.connect(s.on_note); s.served.connect(s.on_served); s.launched.connect(s.on_launched); s.fast.connect(s.on_fast)
+        s.scan_done.connect(s._on_scan); s._scan_tok = 0; s._local_note_t = 0.0; s._local_prompted = False
         s.timer = QTimer(s); s.timer.timeout.connect(s.tick)        # started on open, stopped on close
         s._stream_text = ""; s._stream_dirty = False                  # coalesced repaints while a reply streams
         s._render_timer = QTimer(s); s._render_timer.setSingleShot(True); s._render_timer.timeout.connect(s._flush_stream)
@@ -574,12 +576,14 @@ class Overlay(QWidget):
         if listen: s.start_listening()
         else: s.set_state("idle", "Ready - tap 🎤 or type")
         s.update_mode()
-        if str(s.cfg.get("backend") or "api") == "local" and not s.local.selected_path():
-            s.note.emit("No local model installed yet - download one in Settings > Models, or switch to the API.")
+        if str(s.cfg.get("backend") or "api") == "local" and not s.local.selected_path() and not s.local.ollama_models():
+            s.note.emit("No local model yet - open the header mode chip to set one up, or switch to the API.")
+            if not s._local_prompted:                       # offer the guided setup once per session, not on every open
+                s._local_prompted = True; s.local_setup_needed.emit()
 
     def close_overlay(s):
         s._render_timer.stop(); s._stream_dirty = False; s._watchdog.stop()
-        QToolTip.hideText(); s.req += 1; s.speaker.stop(); s.stop_ev.set(); s.ai_cursor_hide(); s.close_board(); s.hide_pill()
+        QToolTip.hideText(); s.req += 1; s._scan_tok += 1; s.speaker.stop(); s.stop_ev.set(); s.ai_cursor_hide(); s.close_board(); s.hide_pill()
         s._think_collapsed = False; s._think_from_open = False
         if s.rec.stream: s.rec.stop()
         was_orb = s._collapsed and not s._ghost                      # closing while it only sits there as the orb
@@ -759,11 +763,23 @@ class Overlay(QWidget):
                 s.set_state("idle", "Image attached - ask your question")
                 return
         limit = max(1, int(s.cfg.get("scan_max_mb", 8))) * 1024 * 1024
-        try:
-            scan = scan_file(path, max_bytes=limit)
-        except Exception as ex:
-            s.note.emit(f"Could not scan that file ({str(ex)[:100]})."); return
-        if scan.error:
+        # Reading and parsing a large PDF/zip/log used to happen on the GUI thread and froze the overlay.
+        s._scan_tok += 1; tok = s._scan_tok
+        s.set_state("idle", f"Scanning {os.path.basename(path)}…")
+
+        def work():
+            try: scan = scan_file(path, max_bytes=limit)
+            except Exception as ex:
+                s.scan_done.emit(tok, None, str(ex)[:120]); return
+            s.scan_done.emit(tok, scan, "")
+        threading.Thread(target=work, daemon=True, name="file-scan").start()
+
+    def _on_scan(s, tok, scan, err):
+        """A finished background scan: only the newest one may update the overlay."""
+        if tok != s._scan_tok: return
+        if err or scan is None:
+            s.note.emit(f"Could not scan that file ({err})."); s.set_state("idle", "Could not scan that file"); return
+        if getattr(scan, "error", ""):
             s.note.emit(scan.error); s.set_state("idle", "Could not scan that file"); return
         s.file_ctx = scan
         s.region = None; s.region_rect = None; s.set_region(None)
@@ -1024,35 +1040,49 @@ class Overlay(QWidget):
     def providers(s):
         """Eligible providers in priority order: the local model first in Local / Auto mode, then the API list.
 
-        A local runtime that is not up yet never leaves the user with a dead overlay: the saved API providers
-        answer this request while the local server starts in the background. Local mode says so; Auto mode is
-        silent, because falling back there is the whole point.
+        Everything here reads the cached runtime probe, so building a request never performs a network call on
+        the GUI thread. A local runtime that is not up yet starts in the background while the saved API providers
+        answer this request; Local mode says so, Auto mode falls back silently (that is its purpose).
         """
         api = provider_chain(s.cfg["providers"])
         mode = str(s.cfg.get("backend") or "api")
         if mode not in ("local", "auto") or getattr(s, "local", None) is None: return api
         local = s.local.provider()
         if local is not None: return [local] + api
-        if not s.local.server_running():
-            s.local.ensure_provider_async()
+        s.local.ensure_provider_async()                       # non-blocking: one worker, guarded by a lock
         if not api:
-            s.note.emit("No local model is ready - download one in Settings > Models, or add an API key.")
+            s.note.emit("No local model is ready yet - opening local setup…")
+            if not s._local_prompted:                     # offer once, not on every message
+                s._local_prompted = True; s.local_setup_needed.emit()
             return []
-        s.note.emit("Local model is not ready yet - using the saved API provider for this request." if mode == "local"
-                    else "Auto: the local model is idle - using the API provider.")
+        now = time.time()
+        if now - s._local_note_t > 20:                        # do not overwrite the status line on every step
+            s._local_note_t = now
+            s.note.emit("Local model is not ready yet - using the saved API provider for this request." if mode == "local"
+                        else "Auto: the local model is idle - using the API provider.")
         return api
 
     def backend_name(s):
-        """Short, honest description of the backend that would answer right now (the overlay header)."""
+        """Short, honest description of the backend that would answer right now (the overlay header).
+
+        Uses only cached state, so the header can be refreshed from any UI event without a socket timeout.
+        """
         mode = str(s.cfg.get("backend") or "api")
         if mode in ("local", "auto"):
             p = s.local.provider()
             if p is not None:
-                model = os.path.splitext(os.path.basename(s.local.selected_path() or ""))[0] or p.get("model", "local")
+                if p.get("name", "").endswith("(Ollama)"):
+                    model = str(p.get("model") or "local")
+                else:
+                    model = os.path.splitext(os.path.basename(s.local.selected_path() or ""))[0] or p.get("model", "local")
                 return ("⚡ Local · " if mode == "local" else "⚡ Auto · ") + model[:26]
-            if s.local.selected_path():
+            if s.local.starting():
+                return "⚡ Local · starting…" if mode == "local" else "⚡ Auto · starting local…"
+            if s.local.selected_path() or s.local.ollama_models():
                 return "⚡ Local · model ready" if mode == "local" else "⚡ Auto · local idle"
-            return "⚡ Local · no model" if mode == "local" else "☁ Auto · API"
+            if s.local.ollama_installed():
+                return "⚡ Local · Ollama stopped" if mode == "local" else "⚡ Auto · local stopped"
+            return "⚡ Local · set up needed" if mode == "local" else "☁ Auto · API"
         provs = [p for p in (s.cfg.get("providers") or []) if p.get("enabled", True)]
         return ("☁ " + str(provs[0].get("name") or "API")) if provs else "☁ No API key"
 
@@ -1060,7 +1090,41 @@ class Overlay(QWidget):
         lbl = getattr(s, "mode_lbl", None)
         if lbl is None: return
         lbl.setText(s.backend_name())
-        lbl.setToolTip("Active AI backend. Click to switch between a local model and the cloud API.")
+        lbl.setToolTip("Active AI backend: click to switch between Local, External API and Auto.")
+
+    def mode_menu(s):
+        """The API / Local / Auto selector, right on the overlay header."""
+        m = QMenu(s)
+        cur = str(s.cfg.get("backend") or "api")
+        for label, key in (("⚡  Local model (offline)", "local"), ("☁  External API", "api"),
+                           ("⚡☁  Auto (local when ready)", "auto")):
+            a = m.addAction(label); a.setCheckable(True); a.setChecked(cur == key)
+            a.triggered.connect(lambda _=False, k=key: s.switch_backend(k))
+        m.addSeparator()
+        a = m.addAction("Local models & providers…")
+        a.triggered.connect(lambda: (s.close_overlay(), QTimer.singleShot(260, s.open_models.emit)))
+        m.exec(QCursor.pos())
+
+    def switch_backend(s, mode):
+        """Switch inference backend from the overlay, persist it, and bring the local runtime up if needed."""
+        mode = mode if mode in ("api", "local", "auto") else "api"
+        if str(s.cfg.get("backend") or "api") == mode:
+            s.note.emit("Already using " + s.backend_name()); return
+        s.cfg["backend"] = mode
+        try: save_cfg(s.cfg)
+        except Exception as ex: s.note.emit(f"Could not save the backend ({str(ex)[:80]}) - it applies until restart.")
+        s.update_mode()
+        if mode == "api":
+            s.note.emit("Using " + s.backend_name()); return
+        if s.local.provider() is not None:
+            s.note.emit("Using " + s.backend_name()); return
+        if s.local.selected_path() or s.local.ollama_installed():
+            s.note.emit("Starting the local model…")
+            s.local.ensure_provider_async()
+            QTimer.singleShot(3000, s.update_mode)
+        else:
+            s.note.emit("No local runtime yet - opening local setup…")
+            s.local_setup_needed.emit()
 
     def system_prompt(s, kind, screen, img, attach=None):
         """`img` may be a (width, height) tuple: the screenshot only needs encoding in the worker thread.
@@ -1101,7 +1165,12 @@ class Overlay(QWidget):
         if not auto: s.speaker.stop(); s.step = 0; s.stop_ev.clear(); s.recoveries = 0; s.fail_streak = False; s.exec_lines = []; s._exec_render()
         s._last_auto = auto; s.req += 1; rid = s.req; provs = s.providers(); s._answer_with = ""
         if not provs:
-            s.set_state("idle", "No provider"); s.partial.emit(rid, "⚠️ Add a provider + API key in ⚙ Settings → Providers, or download a local model in Settings → Models."); return
+            s.set_state("idle", "No provider")
+            s.partial.emit(rid, "⚠️ No answer source yet. Click the mode chip in the header to set up a local model, "
+                                "or add an API provider in ⚙ Settings → Providers.")
+            if str(s.cfg.get("backend") or "api") in ("local", "auto") and not s._local_prompted:
+                s._local_prompted = True; s.local_setup_needed.emit()
+            return
         fctx = s.file_ctx if kind == "chat" else None
         shown = text
         if fctx is not None:                 # a scanned file travels with the next message, then stops being attached

@@ -513,6 +513,113 @@ class ModelDownloadDialog(QDialog):
         super().reject()
 
 
+class OllamaSetupDialog(QDialog):
+    """Install Ollama, start it and pull a small model - with live status, real progress, retry and cancel.
+
+    This is the non-failing path that replaces the old “Ollama is not installed” error: the recovery steps run
+    in a worker thread, every step is visible, a permission or network problem is explained with what to do
+    next, and Retry reuses the installed pieces instead of starting over.
+    """
+    status = pyqtSignal(str)
+    progress = pyqtSignal(int, int, str)
+    done = pyqtSignal(bool, str)
+
+    def __init__(s, app, parent=None, autostart=True, model=""):
+        super().__init__(parent); s.app = app; s.mgr = app.ov.local
+        s.ok = False; s.message = ""; s._busy = False; s._cancel = threading.Event()
+        s.setWindowTitle("Set up Ollama"); s.setMinimumWidth(600); s.setStyleSheet(SETTINGS_QSS)
+        v = QVBoxLayout(s); v.setContentsMargins(22, 20, 22, 18); v.setSpacing(10)
+        t = QLabel("Local model · Ollama"); t.setObjectName("h1"); v.addWidget(t)
+        v.addWidget(hint_label("Ollama runs models on this PC with no API key. If it is missing, the app downloads the "
+                               "official installer, starts the service and pulls a small model - all from here. "
+                               "Nothing is installed without this screen."))
+        det = []
+        try:
+            if s.mgr.ollama_installed(): det.append("installed")
+            if s.mgr.ollama_running(): det.append("running")
+            tags = s.mgr.ollama_models()
+            if tags: det.append("models: " + ", ".join(tags[:4]))
+        except Exception:
+            pass
+        s.detected = hint_label("Detected: " + (" · ".join(det) if det else "not installed yet")); v.addWidget(s.detected)
+        form = QFormLayout()
+        s.model = QComboBox(); s.model.setEditable(True)
+        seen = []
+        for tag in [model, getattr(s.mgr, "ollama_model", lambda: "")(), "qwen2.5:0.5b", "qwen2.5:1.5b", "llama3.2:1b", "llama3.2:3b", "phi3:mini"]:
+            tag = str(tag or "").strip()
+            if tag and tag not in seen: seen.append(tag); s.model.addItem(tag)
+        form.addRow("Model", s.model); v.addLayout(form)
+        v.addWidget(hint_label("qwen2.5:0.5b is about 0.4 GB and fast on CPU. Any other Ollama tag also works."))
+        s.state = hint_label("Ready to start."); s.state.setWordWrap(True); v.addWidget(s.state)
+        s.bar = QProgressBar(); s.bar.setRange(0, 100); s.bar.setValue(0); s.bar.setTextVisible(False); s.bar.hide(); v.addWidget(s.bar)
+        s.note = hint_label(""); s.note.setWordWrap(True); s.note.hide(); v.addWidget(s.note)
+        row = QHBoxLayout(); s.close_btn = QPushButton("Close"); s.cancel = QPushButton("Cancel"); s.go = QPushButton("Install & start")
+        s.go.setObjectName("save"); s.cancel.hide()
+        row.addStretch(); row.addWidget(s.close_btn); row.addWidget(s.cancel); row.addWidget(s.go); v.addLayout(row)
+        s.go.clicked.connect(s.start); s.cancel.clicked.connect(s.cancel_setup); s.close_btn.clicked.connect(s.reject)
+        s.status.connect(s.state.setText); s.progress.connect(s._on_progress); s.done.connect(s._on_done)
+        if autostart: QTimer.singleShot(150, s.start)
+
+    def _on_progress(s, done, total, text):
+        s.bar.show()
+        if total > 0:
+            s.bar.setRange(0, 100); s.bar.setValue(max(0, min(100, int(done * 100 / total))))
+        else:
+            s.bar.setRange(0, 0)                     # indeterminate: the step has no byte count
+        if text: s.state.setText(text)
+
+    def start(s):
+        if s._busy: return
+        model = s.model.currentText().strip()
+        s._cancel.clear(); s._busy = True; s.ok = False; s.message = ""
+        s.go.setEnabled(False); s.go.setText("Working…"); s.cancel.show(); s.close_btn.setEnabled(False)
+        s.note.hide(); s.bar.show(); s.bar.setRange(0, 0); s.state.setText("Checking Ollama…")
+
+        def work():
+            try:
+                ok, msg = s.mgr.ensure_ollama(model, on_status=lambda t: s.status.emit(str(t)),
+                                              on_progress=lambda d, t, x: s.progress.emit(d, t, x),
+                                              cancel=s._cancel.is_set, allow_install=True)
+            except Exception as ex:                     # ensure_ollama normally never raises; be certain
+                ok, msg = False, f"Unexpected error: {str(ex)[:180]}"
+            s.done.emit(bool(ok), str(msg))
+        threading.Thread(target=work, daemon=True, name="ollama-setup-dialog").start()
+
+    def _on_done(s, ok, msg):
+        s._busy = False; s.go.setEnabled(True); s.cancel.hide(); s.close_btn.setEnabled(True)
+        if ok:
+            s.ok = True; s.message = msg; s.bar.setRange(0, 100); s.bar.setValue(100)
+            s.state.setText("✓ " + msg)
+            c = s.app.cfg
+            c["backend"] = "local"; c["local_runtime"] = "ollama"; c["setup_done"] = True
+            # ensure_ollama() already stored the real tag; re-reading the (cold) probe here could
+            # replace it with the default model, so the saved tag is left untouched.
+            try: save_cfg(c)
+            except Exception as ex: s.note.setText(f"Settings could not be written: {ex}"); s.note.show()
+            try: s.app.ov.update_mode()
+            except Exception: pass
+            try: s.app.settings.models.load(); s.app.settings.models.refresh()
+            except Exception: pass
+            s.go.setText("Continue")
+            try: s.go.clicked.disconnect()
+            except Exception: pass
+            s.go.clicked.connect(s.accept)
+        else:
+            s.bar.hide(); s.go.setText("Retry")
+            s.state.setText("⚠ " + msg)
+            s.note.setText("You can retry after fixing the problem above. If Ollama cannot be installed here, "
+                           "install it from https://ollama.com/download and press Retry - your other settings are untouched.")
+            s.note.show()
+
+    def cancel_setup(s):
+        s._cancel.set(); s.state.setText("Cancelling…"); s.cancel.setEnabled(False)
+
+    def reject(s):
+        if s._busy:
+            s._cancel.set(); s.state.setText("Cancelling…"); return
+        super().reject()
+
+
 class SetupWizard(QDialog):
     """Startup / “Switch mode” screen: choose Local (offline) or External API, and set it up right here."""
     progress = pyqtSignal(int, int, float)
@@ -542,7 +649,7 @@ class SetupWizard(QDialog):
         s.later.clicked.connect(s.reject); s.go.clicked.connect(s.accept)
         s.progress.connect(s._on_progress); s.dl_done.connect(s._on_dl_done)
         s.set_mode("local" if str(app.cfg.get("backend") or "") in ("local", "auto") else "api")
-        s._fill_models(); s._preset_changed()
+        s._fill_models(); s._ollama_line(); s._preset_changed()
 
     # ---------- mode ----------
     def set_mode(s, mode):
@@ -567,8 +674,30 @@ class SetupWizard(QDialog):
         s.folder = QPushButton("Open models folder")
         r.addWidget(s.dl); r.addWidget(s.folder); r.addStretch(); v.addLayout(r)
         s.dl.clicked.connect(s.download); s.folder.clicked.connect(s.open_folder)
+        r2 = QHBoxLayout(); s.ollama = QPushButton("Set up Ollama automatically…")
+        s.ollama.setToolTip("No model file to download? Install Ollama, start it and pull a small model from here.")
+        s.ollama.clicked.connect(s.setup_ollama); r2.addWidget(s.ollama); r2.addStretch(); v.addLayout(r2)
+        s.olstat = hint_label(""); s.olstat.setWordWrap(True); v.addWidget(s.olstat)
         v.addWidget(hint_label(f"A model needs roughly its download size in RAM while it runs. Saved in {s.mgr.dir}"))
         return w
+
+    def setup_ollama(s):
+        d = OllamaSetupDialog(s.app, s, autostart=True)
+        d.exec()
+        try: s.mgr.invalidate_probe()
+        except Exception: pass
+        s._fill_models()
+        if d.ok:
+            s.msg.setText("Ollama is ready - press Continue to use it offline.")
+
+    def _ollama_line(s):
+        try:
+            tags = s.mgr.ollama_models()
+            if tags: s.olstat.setText("Ollama is running with " + ", ".join(tags[:3]) + " - press Continue to use it.")
+            elif s.mgr.ollama_installed(): s.olstat.setText("Ollama is installed but not running. Use “Set up Ollama automatically” to start it.")
+            else: s.olstat.setText("Ollama is not installed. “Set up Ollama automatically” installs it, starts it and pulls a model.")
+        except Exception:
+            s.olstat.setText("")
 
     def _fill_models(s):
         for i in range(s.models.count()):
@@ -649,9 +778,21 @@ class SetupWizard(QDialog):
             if not path:
                 models = s.mgr.list_models()
                 path = models[0]["path"] if models else None
+            ollama_tags = []
+            try: ollama_tags = s.mgr.ollama_models()
+            except Exception: pass
+            if not path and ollama_tags:
+                # Ollama is the local runtime here: no GGUF file is needed at all.
+                c["backend"] = "local"; c["local_runtime"] = "ollama"
+                c["local_ollama_model"] = s.mgr.ollama_model()
+                c["setup_done"] = True
+                try: save_cfg(c)
+                except Exception as ex: s.msg.setText(f"Couldn't write config.json: {ex}"); return
+                super().accept(); return
             if not path:
-                s.msg.setText("Download a model first (or choose External API)."); return
+                s.msg.setText("Download a model, or press “Set up Ollama automatically” (or choose External API)."); return
             c["backend"] = "local"; c["local_model"] = os.path.basename(path)
+            c["local_runtime"] = "llama" if s.mgr.llama_binary() else "auto"
         else:
             name = s.preset.currentText(); url = s.url.text().strip(); model = s.model.text().strip(); key = s.key.text()
             if not url: s.msg.setText("Enter the API endpoint URL for this provider."); return
@@ -693,6 +834,9 @@ class ModelPanel(QObject):
         f1.addRow("Answers come from", s.backend); f1.addRow("Local runtime", s.runtime); v1.addWidget(s.backend_hint)
         row0 = QHBoxLayout(); s.setup = QPushButton("Switch AI mode…"); s.setup.clicked.connect(s.switch_mode)
         row0.addWidget(s.setup); row0.addStretch(); v1.addLayout(row0)
+        s.ollama_btn = QPushButton("Set up Ollama automatically…")
+        s.ollama_btn.setToolTip("Install Ollama if needed, start it, and pull a small model - with progress and retry.")
+        s.ollama_btn.clicked.connect(lambda: s.setup_ollama(auto=True))
         s.backend.currentIndexChanged.connect(s.apply); s.runtime.currentIndexChanged.connect(s.apply)
         s.cards.append(c1)
 
@@ -713,7 +857,8 @@ class ModelPanel(QObject):
                                               "Put llama-server.exe in a “llama” folder next to the app if it is not installed on your PATH.")
         s.run_state = hint_label(""); f3.addRow("Status", s.run_state)
         row = QHBoxLayout(); s.start = QPushButton("Start local server"); s.stop = QPushButton("Stop")
-        s.start.clicked.connect(s.start_server); s.stop.clicked.connect(s.stop_server); row.addWidget(s.start); row.addWidget(s.stop); row.addStretch()
+        s.start.clicked.connect(s.start_server); s.stop.clicked.connect(s.stop_server)
+        row.addWidget(s.start); row.addWidget(s.stop); row.addWidget(s.ollama_btn); row.addStretch()
         v3.addLayout(row)
         v3.addWidget(hint_label(f"Models folder: {s.mgr.dir}"))
         s.cards.append(c3)
@@ -739,6 +884,18 @@ class ModelPanel(QObject):
         s._hint()
         try: s.app.ov.update_mode()
         except Exception: pass
+        # Choosing Local (or Auto) with nothing to run used to leave the app quietly on the API. Bring the
+        # selected runtime up instead, and open the guided install when a piece is missing.
+        mode = c["backend"]
+        if mode in ("local", "auto") and not getattr(s, "_ollama_prompted", False):
+            ready = bool(s.mgr.provider())
+            if not ready:
+                s.mgr.ensure_provider_async()
+                has_gguf = bool(s.mgr.selected_path())
+                has_ollama = bool(s.mgr.ollama_models())
+                if not has_gguf and not has_ollama and c["local_runtime"] in ("auto", "ollama"):
+                    s._ollama_prompted = True
+                    QTimer.singleShot(80, lambda: s.setup_ollama(auto=True))
 
     def switch_mode(s):
         if not s.app.show_setup(): return
@@ -749,18 +906,23 @@ class ModelPanel(QObject):
         s.runtime.setEnabled(mode in ("local", "auto"))
         if mode == "api":
             s.backend_hint.setText("Using the configured API providers, tried top to bottom in Settings > Providers.")
-        elif mode == "auto" and s.mgr.selected_path():
+        elif mode == "auto" and (s.mgr.selected_path() or s.mgr.ollama_models()):
             s.backend_hint.setText("Auto mode: the local model answers when it is running; otherwise the API providers take over. "
                                    "Nothing is started in the background unless a request arrives.")
+        elif mode == "auto" and s.mgr.ollama_installed():
+            s.backend_hint.setText("Auto mode: Ollama is installed but not running. “Set up Ollama automatically” starts it and pulls a model.")
         elif mode == "auto":
-            s.backend_hint.setText("Auto mode: no local model is installed yet, so requests use the API providers. Download one below to enable local answers.")
-        elif s.mgr.selected_path():
+            s.backend_hint.setText("Auto mode: no local model yet, so requests use the API providers. Download a GGUF below, or set up "
+                                   "Ollama automatically, to enable local answers.")
+        elif s.mgr.selected_path() or s.mgr.ollama_models():
             s.backend_hint.setText("Local mode: requests go to the local model first; the API list stays as a fallback when it is not running.")
         else:
-            s.backend_hint.setText("Local mode needs a model: download one below, then start the local server.")
+            s.backend_hint.setText("Local mode needs a model: download one below, or press “Set up Ollama automatically” to install, "
+                                   "start and pull one in one step.")
 
     # ---------- models ----------
     def refresh(s):
+        s.mgr.refresh_async()
         models = s.mgr.list_models(); cur = str(s.app.cfg.get("local_model") or "")
         s.lst.blockSignals(True); s.lst.clear()
         for m in models:
@@ -843,16 +1005,32 @@ class ModelPanel(QObject):
     def poll_status(s):
         win = getattr(s.app, "settings", None)          # Settings is still being constructed on the first call
         if win is not None and not win.isVisible(): return
-        state, detail = s.mgr.status()
+        state, detail = s.mgr.status()                 # cached probe: this timer never touches a socket
+        s.mgr.refresh_async()                          # keep the cache warm off the GUI thread
         s.run_state.setText({"running": "● " + detail, "ollama": "● " + detail}.get(state, detail))
-        s.start.setEnabled(state in ("stopped", "no-model") and not s._busy)
+        s.start.setEnabled(state in ("stopped", "no-model", "ollama-stopped", "ollama-missing") and not s._busy)
         s.stop.setEnabled(s.mgr.server_running())
 
+    def setup_ollama(s, auto=False):
+        """The install/start/pull flow, reachable from the runtime card and automatically when Local is chosen."""
+        dlg = getattr(s, "_ol_dlg", None)
+        if dlg is not None and dlg.isVisible():
+            dlg.raise_(); dlg.activateWindow(); return
+        s._ol_dlg = OllamaSetupDialog(s.app, s.app.settings, autostart=auto)
+        s._ol_dlg.finished.connect(lambda _=0: (s.load(), s.refresh()))
+        s._ol_dlg.show(); s._ol_dlg.raise_(); s._ol_dlg.activateWindow()
+
     def start_server(s):
-        s._busy = True; s.run_state.setText("Starting the local server…"); s.start.setEnabled(False)
+        s._busy = True; s.run_state.setText("Starting the local runtime…"); s.start.setEnabled(False)
 
         def work():
-            try: s.status.emit("● llama.cpp is ready on " + s.mgr.start_server())
+            try:
+                rt = str(s.app.cfg.get("local_runtime") or "auto")
+                if rt in ("ollama",) or (rt == "auto" and not s.mgr.llama_binary()):
+                    ok, msg = s.mgr.ensure_ollama(allow_install=True)
+                    s.status.emit(("● " if ok else "⚠ ") + msg)
+                else:
+                    s.status.emit("● llama.cpp is ready on " + s.mgr.start_server())
             except ModelError as ex: s.status.emit("⚠ " + str(ex))
             except Exception as ex: s.status.emit("⚠ " + str(ex)[:160])
             s._busy = False
@@ -1350,8 +1528,12 @@ class Settings(QDialog):
         s.osize.setCurrentIndex(max(0, s.osize.findData(c.get("orb_size", "medium"))))
         s.board_speak.setChecked(bool(c.get("board_speak", True)))
         s._orb_loading = False; s._orb_coords_state()
+        # Snapshot of what the Orb controls showed. On save, only values the user actually changed are written:
+        # a position changed elsewhere (dragging the orb, a re-open) is never replaced by a stale widget value.
+        s._orb_snap = {k: c.get(k) for k in s.ORB_KEYS}
 
     VOICE_KEYS = ("tts_provider", "tts_key", "tts_voice", "tts_model", "tts_url", "voice_style", "voice_persona", "voice_rate", "voice_name", "muted")
+    ORB_KEYS = ("orb_position", "orb_x", "orb_y", "orb_size", "orb_color", "orb_aura_color", "chat_color", "orb_theme_shared")
 
     def showEvent(s, e):
         if not e.spontaneous(): s.load()          # only on a real open - never wipe unsaved edits when restored from minimize
@@ -1435,6 +1617,27 @@ class Settings(QDialog):
         s.app.ov.speaker.stop(); s.app.ov.speaker.say(f"Hi! This is the {VOICE_STYLES[s.vstyle.currentData()]['label']} voice. I can open apps, answer questions and do things for you.")
 
     # ---------- hotkeys ----------
+    def _save_orb(s, c):
+        """Persist the overlay design controls without ever clobbering a newer saved value with a default.
+
+        For each Orb key: if this dialog's control still shows what was loaded, the value currently in the live
+        config wins (that is where an orb drag writes). Only a control the user really changed overrides it.
+        """
+        snap = getattr(s, "_orb_snap", None) or {}
+        custom = s.opos.currentData() == "custom"
+        now = {"orb_position": s.opos.currentData() or "bottom-right",
+               "orb_size": s.osize.currentData() or "medium",
+               "orb_color": getattr(s, "_orb_hex", "#6c8cf5"),
+               "orb_aura_color": getattr(s, "_aura_hex", ""),
+               "chat_color": getattr(s, "_chat_hex", "#6c8cf5"),
+               "orb_theme_shared": s.orb_shared.isChecked()}
+        if custom:
+            now["orb_x"] = int(s.ox.value()); now["orb_y"] = int(s.oy.value())
+        for k, v in now.items():
+            if v != snap.get(k): c[k] = v                  # edited here in this session
+            elif k in c: pass                             # unchanged: keep the live (possibly just dragged) value
+            elif k in snap: c[k] = snap[k]
+
     def reset_hk(s):
         for k, _ in HK_LABELS: s.edits[k].setText(DEFAULTS[k])
 
@@ -1471,13 +1674,8 @@ class Settings(QDialog):
                          stt_key=s.skey.text(), stt_model=s.smodel.text().strip(), display=s.disp.currentData() or "cursor",
                          muted=not s.speak_on.isChecked(), speak_notices=s.spk_notices.isChecked(), voice_style=s.vstyle.currentData(), voice_persona=s.persona.currentData(),
                          voice_rate=s.vrate.value(), voice_name=s.vname.currentData() or "", listen_mode=s.listen.currentData(), vault_ai=s.vault_ai.isChecked(),
-                         vault_session_min=s.vsess.currentData(), orb_position=s.opos.currentData() or "bottom-right",
-                         orb_x=(s.ox.value() if s.opos.currentData() == "custom" else s.app.cfg.get("orb_x", -1)),
-                         orb_y=(s.oy.value() if s.opos.currentData() == "custom" else s.app.cfg.get("orb_y", -1)),
-                         orb_color=getattr(s, "_orb_hex", "#6c8cf5"),
-                         orb_aura_color=getattr(s, "_aura_hex", ""),
-                         chat_color=getattr(s, "_chat_hex", "#6c8cf5"), orb_theme_shared=s.orb_shared.isChecked(),
-                         orb_size=s.osize.currentData() or "medium", board_speak=s.board_speak.isChecked(), **combos)
+                         vault_session_min=s.vsess.currentData(), board_speak=s.board_speak.isChecked(), **combos)
+        s._save_orb(s.app.cfg)
         s.app.vault.session_min = int(s.vsess.currentData())
         if s.app.vault.session_min == 0: s.app.vault.lock_now()
         normalize_orb(s.app.cfg)

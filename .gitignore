@@ -4,6 +4,11 @@ build/
 dist/
 *.spec
 config.json
+config.json.bak
+config.json.corrupt
+config.json.tmp
+crash.log
+crash.log.1
 memory.json
 vault.bin
 .env

@@ -4,7 +4,7 @@ Everything here is UI-free (apart from QColor used to validate colours), so it c
 without creating a QApplication.
 """
 
-import sys, os, io, re, ast, csv, uuid, copy, json, wave, time, math, queue, base64, threading, subprocess, webbrowser, tempfile, struct, secrets
+import sys, os, io, re, ast, csv, uuid, copy, json, wave, time, math, queue, base64, threading, subprocess, webbrowser, tempfile, struct, secrets, shutil
 import urllib.parse, html
 from dataclasses import dataclass, field
 import requests, keyboard, numpy as np, sounddevice as sd
@@ -39,6 +39,9 @@ FROZEN = getattr(sys, "frozen", False)
 PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE = os.path.dirname(sys.executable) if FROZEN else os.path.dirname(PKG_DIR)   # the folder next to the app
 CFG_PATH = os.path.join(BASE, "config.json")
+CFG_BACKUP = CFG_PATH + ".bak"                 # last known good copy, used when a write is interrupted
+CFG_LOCK = threading.RLock()                   # serialises saves (the orb drag, Settings and workers can all save)
+LOAD_WARNING = ""                              # set by load_cfg() when the saved settings could not be read as-is
 APP_VERSION = "1.0.0"                  # must match your release tag without the v (v1.0.0 -> 1.0.0)
 GITHUB_REPO = "mewo010/Gemini-overlay-4.0"   # the app looks at this repo's GitHub Releases
 BUNDLED_CFG = os.path.join(getattr(sys, "_MEIPASS", BASE), "config.json")
@@ -304,13 +307,40 @@ def orb_rect(cfg, screen, size=None):
     return QRect(x, y, size, size)
 
 
+def _read_cfg_file(path):
+    """(dict, error) for one settings file. Never raises, so a damaged file cannot stop the app."""
+    try:
+        with open(path, encoding="utf-8") as f: data = json.load(f)
+        return (data, "") if isinstance(data, dict) else ({}, "not a JSON object")
+    except FileNotFoundError:
+        return {}, ""
+    except Exception as ex:
+        return {}, str(ex)[:160]
+
+
 def load_cfg():
+    """Load settings so that an interrupted write or a damaged file can never silently reset the user's setup.
+
+    Order: bundled defaults -> config.json -> the last good config.json.bak (only when the main file is broken).
+    A broken file is kept next to the app as config.json.corrupt for recovery, and LOAD_WARNING says what happened
+    so the UI can tell the user instead of pretending everything is new.
+    """
+    global LOAD_WARNING
+    LOAD_WARNING = ""
     cfg = copy.deepcopy(DEFAULTS); saved = {}
     for path in dict.fromkeys((BUNDLED_CFG, CFG_PATH)):
-        if os.path.exists(path):
-            try: data = json.load(open(path, encoding="utf-8"))
-            except Exception: data = {}
-            if isinstance(data, dict): saved.update(data); cfg.update(data)
+        if not os.path.exists(path): continue
+        data, err = _read_cfg_file(path)
+        if err and path == CFG_PATH:                    # main settings damaged: recover the backup, keep the evidence
+            try: shutil.copy2(path, path + ".corrupt")
+            except Exception: pass
+            backup, berr = _read_cfg_file(CFG_BACKUP)
+            if backup and not berr:
+                data, err = backup, ""
+                LOAD_WARNING = "config.json was damaged; the last good backup was restored."
+            else:
+                LOAD_WARNING = f"config.json could not be read ({err}). A copy was kept as config.json.corrupt."
+        if isinstance(data, dict): saved.update(data); cfg.update(data)
     if "setup_done" not in saved and (cfg.get("providers") or cfg.get("local_model")):
         cfg["setup_done"] = True       # an already configured install never sees the first-run screen again
     legacy = {k: cfg.pop(k, "") for k in ("api_key", "model", "gemini_key", "gemini_model")}   # v1 settings -> providers
@@ -331,10 +361,29 @@ def load_cfg():
 
 
 def save_cfg(cfg):
+    """Write settings atomically: the old file stays intact until the new one is fully on disk.
+
+    A crash, a full disk or two saves racing used to truncate config.json, which then loaded as DEFAULTS and
+    wiped the overlay position, the backend choice and every other preference. Now the JSON is serialised in
+    memory first, flushed+fsynced to a temp file, the previous good file is kept as config.json.bak and only then
+    is it swapped in with os.replace (atomic on Windows and POSIX).
+    """
     normalize_providers(cfg)                          # ids must be persisted with the list order
     normalize_orb(cfg)                                # never persist a value that could hide the orb
     normalize_backend(cfg)                            # never persist an unusable backend / tool setting
-    json.dump(cfg, open(CFG_PATH, "w", encoding="utf-8"), indent=2)
+    with CFG_LOCK:
+        text = json.dumps(cfg, indent=2, ensure_ascii=False)      # serialise BEFORE touching the real file
+        folder = os.path.dirname(CFG_PATH) or "."
+        os.makedirs(folder, exist_ok=True)
+        tmp = CFG_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text); f.flush()
+            try: os.fsync(f.fileno())
+            except Exception: pass
+        if os.path.exists(CFG_PATH):
+            try: shutil.copy2(CFG_PATH, CFG_BACKUP)
+            except Exception: pass
+        os.replace(tmp, CFG_PATH)
 
 
 def short_error(r):

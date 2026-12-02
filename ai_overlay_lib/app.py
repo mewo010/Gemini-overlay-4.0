@@ -1,4 +1,6 @@
-"""Application controller: tray, hotkeys, updates and the main entry point."""
+"""Application controller: tray, hotkeys, updates, crash containment and the main entry point."""
+import traceback
+
 from .core import *
 from .accounts import *
 from .system import *
@@ -6,6 +8,64 @@ from .voice import *
 from .connectors import *
 from .chat import *
 from .dialogs import *
+
+# ---------- crash containment ----------
+# PyQt6 prints an unhandled exception raised inside a slot and then aborts the whole process (qFatal). That is
+# what made the app vanish at random. Two layers now prevent it:
+#   1. SafeApplication.notify() wraps every event dispatch, so an exception in a Python slot is logged and the
+#      event loop keeps running instead of terminating the app;
+#   2. sys.excepthook / threading.excepthook catch the rest (main thread and worker threads) and log them.
+# The user sees a non-fatal notice, never a closed window.
+CRASH_LOG = os.path.join(BASE, "crash.log")
+
+
+def log_crash(text):
+    """Append a traceback to crash.log (rotated at 512 KB). Never raises, never touches user data."""
+    try:
+        if os.path.isfile(CRASH_LOG) and os.path.getsize(CRASH_LOG) > 512 * 1024:
+            try: os.replace(CRASH_LOG, CRASH_LOG + ".1")
+            except Exception: pass
+        with open(CRASH_LOG, "a", encoding="utf-8") as f:
+            f.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n{text}\n")
+    except Exception:
+        pass
+
+
+def _error_line(text):
+    lines = [ln for ln in str(text or "").strip().splitlines() if ln.strip()]
+    return (lines[-1] if lines else "unknown error")[:180]
+
+
+class SafeApplication(QApplication):
+    """QApplication whose event dispatch can never kill the process with an unhandled exception."""
+
+    def __init__(s, argv):
+        super().__init__(argv)
+        s.error_handler = None
+
+    def report(s, text=None):
+        text = text or traceback.format_exc()
+        log_crash(text)
+        if s.error_handler:
+            try: s.error_handler(text)
+            except Exception: pass
+
+    def notify(s, receiver, event):
+        try:
+            return super().notify(receiver, event)
+        except Exception:
+            s.report()
+            return False
+
+
+def _thread_excepthook(args):
+    """A crashed worker thread is logged (the UI already has request-level fallbacks for its results)."""
+    try:
+        text = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+        log_crash(f"[thread {getattr(args.thread, 'name', '?')}]\n{text}")
+    except Exception:
+        pass
+
 
 # ---------- update check (GitHub Releases) ----------
 def _vtuple(v): return tuple(int(x) for x in re.findall(r"\d+", str(v))[:4]) or (0,)
@@ -44,6 +104,7 @@ class App(QObject):
         s.toggle.connect(s.ov.toggle); s.summ.connect(s.ov.hotkey_summarize); s.area.connect(s.ov.hotkey_area)
         s.stop.connect(s.ov.emergency_stop); s.ov.open_settings.connect(s.show_settings); s.ov.open_conn.connect(lambda: s.show_settings("Connections"))
         s.ov.open_models.connect(lambda: s.show_settings("Models"))
+        s.ov.local_setup_needed.connect(s.show_ollama_setup)        # never leave Local mode with only an error
         pm = QPixmap(32, 32); pm.fill(Qt.GlobalColor.transparent)
         p = QPainter(pm); p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setBrush(QColor("#8ab4f8")); p.setPen(Qt.PenStyle.NoPen); p.drawEllipse(4, 4, 24, 24); p.end()
@@ -58,8 +119,31 @@ class App(QObject):
         s.hub = ConnectorHub(s.cfg); s.ov.hub = s.hub
         s.hub.notice.connect(s.on_notice); s.hub.replied.connect(s.ov.on_replied); s.hub.status.connect(s.settings.on_conn_status)
         s.tray.messageClicked.connect(s.open_notifications); QTimer.singleShot(1500, s.hub.apply)
+        QTimer.singleShot(0, s.ov.local.refresh_async)          # warm the runtime cache off the UI thread at startup
+        if LOAD_WARNING:                                        # a damaged config was recovered, not silently reset
+            QTimer.singleShot(900, lambda: s.tray.showMessage("AI Overlay - settings recovered", LOAD_WARNING,
+                                                              QSystemTrayIcon.MessageIcon.Warning, 8000))
         if not s.cfg.get("setup_done"): QTimer.singleShot(350, s.start_setup)      # first run: choose local model or API
         elif not s.ov.providers(): s.show_settings()
+
+    def on_error(s, text):
+        """A caught exception: tell the user it was handled, and stay alive."""
+        first = _error_line(text)
+        try: s.ov.note.emit("Recovered from an error: " + first)
+        except Exception: pass
+        try: s.tray.showMessage("AI Overlay - error caught", "The app kept running. " + first,
+                                QSystemTrayIcon.MessageIcon.Warning, 6000)
+        except Exception: pass
+
+    def show_ollama_setup(s, auto=True):
+        """Open the guided local-runtime setup (install -> start -> pull), reusing an open dialog."""
+        d = getattr(s, "_ollama_dlg", None)
+        if d is not None and d.isVisible():
+            d.raise_(); d.activateWindow(); return d
+        s._ollama_dlg = OllamaSetupDialog(s, None, autostart=bool(auto))
+        s._ollama_dlg.finished.connect(lambda _=0: s.ov.update_mode())
+        s._ollama_dlg.show(); s._ollama_dlg.raise_(); s._ollama_dlg.activateWindow()
+        return s._ollama_dlg
 
     # ---------- connected apps ----------
     def on_notice(s, n):
@@ -147,8 +231,12 @@ class App(QObject):
 
 
 def main():
-    qapp = QApplication(sys.argv); qapp.setQuitOnLastWindowClosed(False)
+    qapp = SafeApplication(sys.argv); qapp.setQuitOnLastWindowClosed(False)
     app = App(qapp)
+    qapp.error_handler = app.on_error                             # a caught slot error becomes a notice, not an exit
+    sys.excepthook = lambda t, v, tb: qapp.report("".join(traceback.format_exception(t, v, tb)))
+    threading.excepthook = _thread_excepthook
+    if LOAD_WARNING: log_crash("[config] " + LOAD_WARNING)
     sys.exit(qapp.exec())
 
 
